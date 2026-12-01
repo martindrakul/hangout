@@ -1196,6 +1196,35 @@ function UI.watchChatPickers()
 	end
 end
 
+-- The Enter key and /ho open your normal chat box with "/hh " ready to go. Typing "/"
+-- straight away means you want some other command, so drop the "/hh " and leave just
+-- the "/": then /w, /s, /reload and the rest work as usual.
+local slashWatched = {}
+
+local function watchSlash(box)
+	if not box or slashWatched[box] then return end
+	slashWatched[box] = true
+	box:HookScript("OnTextChanged", function(self, byUser)
+		if not byUser then return end
+		-- Hands off Blizzard's chat box while chat is locked down (boss fights,
+		-- battlegrounds): an addon changing its text then can get your own lines blocked.
+		if ns.lockdown() then return end
+		local text = self:GetText()
+		if not ns.readable(text) or not text:match("^/[Hh][Hh] /$") then return end
+		self:SetText("/")
+		self:SetCursorPosition(1)
+	end)
+end
+
+function UI.watchChatSlash()
+	if type(CHAT_FRAMES) ~= "table" then return end
+	for _, frameName in ipairs(CHAT_FRAMES) do
+		local f = _G[frameName]
+		local box = f and (f.editBox or _G[frameName .. "EditBox"])
+		if box then pcall(watchSlash, box) end
+	end
+end
+
 -- Give the Hangout box the same ":" emote picker Twitch Emotes adds to chat boxes.
 local function attachEmotePicker()
 	if not input or input.hangoutPicker then return end
@@ -1580,6 +1609,8 @@ ns.on("HANGOUT_LOGIN", function()
 	-- case it hadn't finished the first time.
 	C_Timer.After(3, UI.watchChatPickers)
 	C_Timer.After(12, UI.watchChatPickers)
+	UI.watchChatSlash()
+	C_Timer.After(12, UI.watchChatSlash)
 	C_Timer.After(2, function()
 		attachEmotePicker()
 		renderRoom(ns.Room.activeId())

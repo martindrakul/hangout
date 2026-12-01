@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- When Enter or `/ho` opens your normal chat box with `/hh ` ready, typing `/` as the first key clears it and leaves just `/`, so `/w`, `/s`, `/reload` and other commands work without deleting `/hh ` first. This is skipped during boss fights and battlegrounds, because changing Blizzard's chat box then could get your own lines blocked.
+
 ## 1.2.2
 
 These changes were meant for 1.2.1 but missed its upload.

@@ -71,7 +71,10 @@ local function newObject(client, kind)
 	setmetatable(o, mt)
 	function o:SetScript(name, fn) self._scripts[name] = fn end
 	function o:GetScript(name) return self._scripts[name] end
-	function o:HookScript(name, fn) self._scripts[name] = fn end
+	function o:HookScript(name, fn)
+		local prev = self._scripts[name]
+		self._scripts[name] = prev and function(...) prev(...); fn(...) end or fn
+	end
 	function o:GetName() return self._name end
 	function o:CreateTexture() return newObject(client, "Texture") end
 	function o:SetAlpha(a) self._alpha = a end
@@ -776,6 +779,21 @@ check(C.ns.Room.activeId() == nightId, "clicking the room name in chat brings th
 C.openedChat = nil
 slash(C, "HANGOUT", "")
 check(C.openedChat == "/hh ", "/ho opens the chat box ready to talk")
+do
+	local box = C.env.ChatFrame1.editBox
+	local function typed(text, byUser)
+		box._text = text
+		box._scripts.OnTextChanged(box, byUser ~= false)
+		return box._text
+	end
+	check(typed("/hh /") == "/", "typing / after the ready-made /hh leaves just /, for /w, /s and other commands")
+	check(typed("/HH /") == "/", "whatever the case of /hh")
+	check(typed("/hh hello /") == "/hh hello /", "a / later in the line stays")
+	check(typed("/hh /", false) == "/hh /", "only reacts to your own typing")
+	C.lockdown = true
+	check(typed("/hh /") == "/hh /", "leaves Blizzard's chat box alone during a chat lockdown")
+	C.lockdown = false
+end
 check(C.overrides["ENTER"] == "HANGOUT_FOCUS", "and Enter still belongs to the room while you are talking here")
 slash(C, "HANGOUT", "mode window")
 advance(1)
