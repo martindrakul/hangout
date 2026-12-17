@@ -78,6 +78,11 @@ local function newObject(client, kind)
 	function o:GetName() return self._name end
 	function o:CreateTexture() return newObject(client, "Texture") end
 	function o:SetAlpha(a) self._alpha = a end
+	function o:SetFading(on) self._fading = on end
+	function o:SetTimeVisible(secs) self._timeVisible = secs end
+	function o:SetFadeDuration(secs) self._fadeDuration = secs end
+	function o:ResetAllFadeTimes() self._wakes = (self._wakes or 0) + 1 end
+	function o:IsMouseOver() return self._mouseOver or false end
 	function o:GetStringWidth() return 40 end
 	function o:GetFrameLevel() return self._level or 1 end
 	function o:SetFrameLevel(level) self._level = level end
@@ -780,19 +785,13 @@ C.openedChat = nil
 slash(C, "HANGOUT", "")
 check(C.openedChat == "/hh ", "/ho opens the chat box ready to talk")
 do
+	-- 1.2.3 rewrote "/hh /" to "/" in Blizzard's chat box; that caused errors, so 1.2.4
+	-- leaves the chat box alone again.
 	local box = C.env.ChatFrame1.editBox
-	local function typed(text, byUser)
-		box._text = text
-		box._scripts.OnTextChanged(box, byUser ~= false)
-		return box._text
-	end
-	check(typed("/hh /") == "/", "typing / after the ready-made /hh leaves just /, for /w, /s and other commands")
-	check(typed("/HH /") == "/", "whatever the case of /hh")
-	check(typed("/hh hello /") == "/hh hello /", "a / later in the line stays")
-	check(typed("/hh /", false) == "/hh /", "only reacts to your own typing")
-	C.lockdown = true
-	check(typed("/hh /") == "/hh /", "leaves Blizzard's chat box alone during a chat lockdown")
-	C.lockdown = false
+	box._text = "/hh /"
+	local hook = box._scripts.OnTextChanged
+	if hook then hook(box, true) end
+	check(box._text == "/hh /", "Hangout doesn't change what you type in the normal chat box")
 end
 check(C.overrides["ENTER"] == "HANGOUT_FOCUS", "and Enter still belongs to the room while you are talking here")
 slash(C, "HANGOUT", "mode window")
@@ -946,6 +945,111 @@ C.ns.UI.settings()
 check(C.env.HangoutSettings and C.env.HangoutSettings:IsShown(), "the settings panel opens")
 C.ns.UI.settings()
 check(not C.env.HangoutSettings:IsShown(), "and closes again")
+
+print("old lines fade when the room goes quiet")
+do
+	local pane, win, box = C.pane, C.env.HangoutFrame, C.env.HangoutInputBox
+	local function wakes() return pane._wakes or 0 end
+	local function tick() pane._scripts.OnUpdate(pane, 0.3) end
+	box:ClearFocus()
+	C.ns.UI.window()
+	check(C.ns.db.fade == true and C.ns.UI.fadeAfter() == 60, "fading is on by default, after a minute of quiet")
+	check(pane._fading == true and pane._timeVisible == 60 and pane._fadeDuration == 3,
+		"the message pane fades its lines like Blizzard's chat")
+
+	local here = C.ns.Room.activeId()
+	local w = wakes()
+	A.ns.Room.say("anyone around?", here)
+	advance(2)
+	check(lastGot(C).text == "anyone around?", "(a line arrives in the room C is looking at)")
+	check(wakes() > w, "someone talking brings the whole conversation back")
+
+	local other
+	for _, r in ipairs(C.ns.Room.ordered()) do if r.id ~= here then other = r.id end end
+	if other then
+		w = wakes()
+		C.ns.UI.chat(other, "Moorwyn Stormgaard", "MAGE", "over here", 0, false)
+		check(wakes() == w, "a line in a room you aren't looking at leaves the pane alone")
+		w = wakes()
+		C.ns.UI.selectRoom(other)
+		check(wakes() > w, "switching rooms shows its lines")
+		C.ns.UI.selectRoom(here)
+	end
+
+	tick()
+	w = wakes()
+	win._mouseOver = true
+	tick()
+	check(wakes() == w + 1, "resting the mouse on the window brings the lines back")
+	tick()
+	tick()
+	check(wakes() == w + 1, "without redrawing them over and over")
+	advance(31)
+	tick()
+	check(wakes() == w + 2, "and keeps them up for as long as the mouse stays")
+	win._mouseOver = false
+	tick()
+	w = wakes()
+	advance(40)
+	tick()
+	check(wakes() == w, "once the mouse leaves, they're left to fade")
+	box:SetFocus()
+	tick()
+	check(wakes() == w + 1, "typing in the box keeps them up too")
+	box:ClearFocus()
+	tick()
+
+	C.ns.UI.hide()
+	w = wakes()
+	C.ns.UI.window()
+	check(wakes() > w, "opening the window shows the lines again")
+
+	slash(C, "HANGOUT", "fade off")
+	check(C.ns.db.fade == false and pane._fading == false, "/ho fade off keeps every line up")
+	w = wakes()
+	A.ns.Room.say("still here", here)
+	advance(2)
+	win._mouseOver = true
+	tick()
+	win._mouseOver = false
+	check(wakes() == w, "and nothing wakes lines that never fade")
+	slash(C, "HANGOUT", "fade 30")
+	check(C.ns.db.fade == true and C.ns.UI.fadeAfter() == 30 and pane._timeVisible == 30,
+		"/ho fade 30 turns it back on after 30 seconds of quiet")
+	slash(C, "HANGOUT", "fade 99999")
+	check(C.ns.UI.fadeAfter() == 600, "silly times are clamped")
+	slash(C, "HANGOUT", "status")
+	local said = false
+	for i = 1, 12 do
+		if (C.chat._lines[i] or ""):find("old lines fade: after 10m", 1, true) then said = true end
+	end
+	check(said, "/ho status says how fading is set")
+
+	C.ns.UI.setFadeAfter(60)
+	check(C.ns.UI.stepFadeAfter(1) == 90 and C.ns.UI.stepFadeAfter(-1) == 60, "the settings stepper walks 60s, 90s and back")
+	C.ns.UI.setFadeAfter(50)
+	check(C.ns.UI.stepFadeAfter(-1) == 45, "an odd time steps to the nearest one")
+	C.ns.UI.setFadeAfter(600)
+	check(C.ns.UI.stepFadeAfter(1) == 600, "and stops at the ends")
+	check(C.ns.UI.fadeLabel(45) == "45s" and C.ns.UI.fadeLabel(120) == "2m" and C.ns.UI.fadeLabel(150) == "2m30",
+		"times read naturally")
+	C.ns.UI.setFadeAfter(60)
+
+	C.ns.UI.settings()
+	local button
+	for _, f in ipairs(C.frames) do
+		if f._parent == C.env.HangoutSettings and (f._text or ""):find("^Fade old lines") then button = f end
+	end
+	check(button ~= nil and button._text:find("on", 1, true) ~= nil, "the settings panel has a Fade old lines switch")
+	if button then
+		button._scripts.OnClick(button)
+		check(C.ns.db.fade == false and pane._fading == false, "clicking it turns fading off")
+		check(button._text:find("off", 1, true) ~= nil, "and the button says so")
+		button._scripts.OnClick(button)
+		check(C.ns.db.fade == true, "and on again")
+	end
+	C.ns.UI.settings()
+end
 
 print("the Invite button fills in your target")
 A.target = { "Lyra", "Brightwater" }

@@ -33,6 +33,7 @@ local function help()
 	line("|cffffffff/ho reset|r  put it back in the middle at its old size")
 	heading("settings (all of these are in /ho settings too)")
 	line("|cffffffff/ho font <8-24>|r,  |cffffffff/ho opacity <10-100>|r")
+	line("|cffffffff/ho fade on|off|r  fade old lines when the room is quiet,  |cffffffff/ho fade <seconds>|r  how long until they do")
 	line("|cffffffff/ho color|r  pick the colour Hangout draws itself in")
 	line("|cffffffff/ho sound on|off|r,  |cffffffff/ho emotes on|off|r")
 	line("|cffffffff/ho emotefix on|off|r  repair lines the emote picker rebuilds wrongly")
@@ -158,6 +159,7 @@ local function status()
 	line(("window: %s, text size %d, background %d%%"):format(
 		ns.db.minimized and "minimized" or (ns.db.shown and "open" or "closed"),
 		ns.UI.fontSize(), math.floor(((ns.db.opacity or 0.85) * 100) + 0.5)))
+	line(("old lines fade: %s"):format(ns.db.fade and ("after " .. ns.UI.fadeLabel() .. " of quiet") or "off"))
 	line(("friends online: %d, messages waiting to send: %d"):format(ns.Room.onlineCount(), ns.Comm.queued()))
 	-- The flag and an actual refusal are different things: the client can say chat is
 	-- restricted while our whispers still get through.
@@ -274,6 +276,22 @@ SlashCmdList.HANGOUT = function(msg)
 		local v = strlower(rest)
 		if v == "auto" or v == "always" or v == "never" then ns.db.echo = v end
 		ns.print(("Copy to main chat: %s"):format(ns.db.echo))
+	elseif cmd == "fade" then
+		local v = strlower(strtrim(rest))
+		if tonumber(v) then
+			ns.UI.setFadeAfter(v)
+			ns.UI.setFade(true)
+		elseif v == "on" or v == "off" or v == "" then
+			ns.UI.setFade(onOff(v, ns.db.fade))
+		else
+			ns.print("|cffffffff/ho fade on|r, |cffffffff/ho fade off|r or |cffffffff/ho fade <seconds>|r, like |cffffffff/ho fade 30|r")
+			return
+		end
+		if ns.db.fade then
+			ns.print(("Old lines fade after %s of quiet."):format(ns.UI.fadeLabel()))
+		else
+			ns.print("Old lines stay put.")
+		end
 	elseif cmd == "sound" then
 		ns.db.sound = onOff(strlower(rest), ns.db.sound)
 		ns.print(("Sound: %s"):format(ns.db.sound and "on" or "off"))

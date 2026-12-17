@@ -77,6 +77,7 @@ The gear button in the title bar opens a small panel with everything in it, and 
 - **Colour:** click the swatch for Blizzard's colour picker, or `/ho color ffb873`. It colours room lines, room names, the tabs and the minimized box. Right-click the swatch (or `/ho color reset`) for the original orange.
 - **Text size:** `/ho font 14`, anything from 8 to 24. Starts from whatever your chat font uses.
 - **Background:** `/ho opacity 70` makes the window 70% solid, down to 10% for nearly see-through. The minimized box follows it.
+- **Fade old lines** (on by default): when nobody has talked for a minute, lines fade out of the window like they do in Blizzard's chat. They all come back when someone talks, when you open the window or switch rooms, scroll, type in the box, or rest the mouse on the window. `/ho fade 30` changes the wait to 30 seconds (anything from 5 seconds to 10 minutes), `/ho fade off` keeps every line up.
 - **Lines show up in** (the window or your normal chat), **whisper sound**, **Twitch emotes**, **fix the emote picker**, **Enter opens Hangout**, **keep typing after sending**, **unread badges**, **flash taskbar**, and **copy lines to chat**.
 
 ### Alerts
@@ -113,6 +114,7 @@ The gear button in the title bar opens a small panel with everything in it, and 
 /ho color [hex|reset]   the colour Hangout draws itself in
 /ho font <8-24>         text size
 /ho opacity <10-100>    how solid the background is
+/ho fade on|off|<secs>  fade old lines when the room is quiet
 /ho enter on|off        Enter opens the Hangout box after you talk here
 /ho keeptyping on|off   stay in the box after sending a line
 /ho alerts              unread badges and taskbar flashing

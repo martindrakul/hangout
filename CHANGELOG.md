@@ -1,6 +1,11 @@
 # Changelog
 
-## Unreleased
+## 1.2.4
+
+- Old lines fade out of the window when the room goes quiet, like they do in Blizzard's chat. After a minute with nobody talking they fade away, and they all come back when someone talks, when you open the window or switch rooms, scroll, type in the box, or rest the mouse on the window. Change the wait in the settings panel ("Fade after") or with `/ho fade 30`, from 5 seconds to 10 minutes. `/ho fade off` (or "Fade old lines" in the settings panel) keeps every line up, as before.
+- Undid the 1.2.3 change that turned `/hh /` into `/` in the normal chat box. Changing what's typed in Blizzard's chat box from an addon could get in the way of the game's own chat, so Hangout leaves that box alone again.
+
+## 1.2.3
 
 - When Enter or `/ho` opens your normal chat box with `/hh ` ready, typing `/` as the first key clears it and leaves just `/`, so `/w`, `/s`, `/reload` and other commands work without deleting `/hh ` first. This is skipped during boss fights and battlegrounds, because changing Blizzard's chat box then could get your own lines blocked.
 

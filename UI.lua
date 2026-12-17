@@ -559,6 +559,93 @@ function UI.setOpacity(fraction)
 	return a
 end
 
+-- Fading. Like Blizzard's chat, lines fade out of the window once the room has been
+-- quiet for a while. Anything that means you're following the conversation brings
+-- them all back: someone talking, opening the window, switching rooms, scrolling,
+-- typing in the box or resting the mouse on the window.
+local FADE_DURATION = 3   -- seconds the fade itself takes
+local FADE_STEPS = { 10, 15, 20, 30, 45, 60, 90, 120, 180, 300, 600 }
+local lastWake, wasHeld, holdElapsed = 0, false, 0
+
+function UI.fadeAfter()
+	return (ns.db and ns.db.fadeAfter) or 60
+end
+
+-- "45s", "2m", "1m30"
+function UI.fadeLabel(secs)
+	secs = secs or UI.fadeAfter()
+	if secs < 90 then return ("%ds"):format(secs) end
+	local m, rest = math.floor(secs / 60), secs % 60
+	if rest == 0 then return ("%dm"):format(m) end
+	return ("%dm%02d"):format(m, rest)
+end
+
+local function applyFade()
+	if not messages or not ns.db then return end
+	messages:SetFading(ns.db.fade and true or false)
+	messages:SetTimeVisible(UI.fadeAfter())
+	messages:SetFadeDuration(FADE_DURATION)
+	messages:ResetAllFadeTimes()
+	lastWake = GetTime()
+end
+UI.applyFade = applyFade
+
+-- Bring every line back to full for another stretch.
+local function wakeLines()
+	if not messages or not (ns.db and ns.db.fade) then return end
+	messages:ResetAllFadeTimes()
+	lastWake = GetTime()
+end
+UI.wakeLines = wakeLines
+
+-- While the mouse is on the window or you're typing in the box, the lines stay up.
+-- Checked a few times a second, and only re-woken when needed, because waking redraws
+-- every line.
+local function keepLinesUp(elapsed)
+	if not (ns.db and ns.db.fade) or not frame then return end
+	holdElapsed = holdElapsed + (elapsed or 0)
+	if holdElapsed < 0.25 then return end
+	holdElapsed = 0
+	local held = (frame:IsMouseOver() or (input and input:HasFocus())) and true or false
+	if held and (not wasHeld or GetTime() - lastWake >= UI.fadeAfter() / 2) then
+		wakeLines()
+	end
+	wasHeld = held
+end
+
+function UI.setFade(on)
+	ns.db.fade = on and true or false
+	applyFade()
+	if settingsRefresh then settingsRefresh() end
+	return ns.db.fade
+end
+
+-- Seconds of quiet before lines start fading, from 5 seconds to 10 minutes.
+function UI.setFadeAfter(secs)
+	secs = tonumber(secs)
+	if not secs then return nil end
+	secs = math.max(5, math.min(600, math.floor(secs + 0.5)))
+	ns.db.fadeAfter = secs
+	applyFade()
+	if settingsRefresh then settingsRefresh() end
+	return secs
+end
+
+-- The settings stepper walks through a fixed list rather than adding seconds.
+function UI.stepFadeAfter(direction)
+	local now = UI.fadeAfter()
+	if direction > 0 then
+		for _, v in ipairs(FADE_STEPS) do
+			if v > now then return UI.setFadeAfter(v) end
+		end
+	else
+		for i = #FADE_STEPS, 1, -1 do
+			if FADE_STEPS[i] < now then return UI.setFadeAfter(FADE_STEPS[i]) end
+		end
+	end
+	return now
+end
+
 -- Apply a new colour everywhere it shows: the lines already drawn keep the colour
 -- they were drawn in, so redraw the room as well.
 function UI.setColor(r, g, b)
@@ -725,6 +812,14 @@ local function createSettings()
 		"How solid the window background is. 10% is nearly see-through, 100% is solid. The minimized box follows it.",
 		function() return ("%d%%"):format(math.floor(((ns.db.opacity or 0.85) * 100) + 0.5)) end,
 		function(d) UI.setOpacity((ns.db.opacity or 0.85) + d) end, 0.05)
+	toggle("Fade old lines",
+		"When the room goes quiet, lines fade out of the window like they do in Blizzard's chat. They all come back when someone talks, when you scroll, type in the box or rest the mouse on the window.",
+		function() return ns.db.fade and "on" or "off" end,
+		function() UI.setFade(not ns.db.fade) end)
+	stepper("Fade after",
+		"How long the room has to be quiet before lines start fading, from 10 seconds to 10 minutes. Only matters while fading is on.",
+		function() return UI.fadeLabel() end,
+		function(d) UI.stepFadeAfter(d) end, 1)
 	toggle("Lines show up in",
 		"the window: room lines stay in the Hangout window. your chat: no window at all, room lines appear in your normal chat written like a channel line, and you talk with /hh.",
 		function() return ns.db.mode == "inline" and "your chat" or "the window" end,
@@ -1008,7 +1103,6 @@ function create()
 	messages:SetPoint("BOTTOMRIGHT", -10, 34)
 	messages:SetFontObject(ChatFontNormal)
 	messages:SetJustifyH("LEFT")
-	messages:SetFading(false)
 	messages:SetMaxLines(500)
 	messages:SetIndentedWordWrap(true)
 	messages:SetHyperlinksEnabled(true)
@@ -1054,7 +1148,11 @@ function create()
 			pcall(Emoticons_OnHyperlinkLeave, self, ...)
 		end
 	end)
-	messages:SetScript("OnUpdate", animateEmotes)
+	messages:SetScript("OnUpdate", function(pane, elapsed)
+		keepLinesUp(elapsed)
+		animateEmotes(pane, elapsed)
+	end)
+	applyFade()
 
 	local gear = CreateFrame("Button", nil, frame)
 	gear:SetSize(16, 16)
@@ -1196,35 +1294,6 @@ function UI.watchChatPickers()
 	end
 end
 
--- The Enter key and /ho open your normal chat box with "/hh " ready to go. Typing "/"
--- straight away means you want some other command, so drop the "/hh " and leave just
--- the "/": then /w, /s, /reload and the rest work as usual.
-local slashWatched = {}
-
-local function watchSlash(box)
-	if not box or slashWatched[box] then return end
-	slashWatched[box] = true
-	box:HookScript("OnTextChanged", function(self, byUser)
-		if not byUser then return end
-		-- Hands off Blizzard's chat box while chat is locked down (boss fights,
-		-- battlegrounds): an addon changing its text then can get your own lines blocked.
-		if ns.lockdown() then return end
-		local text = self:GetText()
-		if not ns.readable(text) or not text:match("^/[Hh][Hh] /$") then return end
-		self:SetText("/")
-		self:SetCursorPosition(1)
-	end)
-end
-
-function UI.watchChatSlash()
-	if type(CHAT_FRAMES) ~= "table" then return end
-	for _, frameName in ipairs(CHAT_FRAMES) do
-		local f = _G[frameName]
-		local box = f and (f.editBox or _G[frameName .. "EditBox"])
-		if box then pcall(watchSlash, box) end
-	end
-end
-
 -- Give the Hangout box the same ":" emote picker Twitch Emotes adds to chat boxes.
 local function attachEmotePicker()
 	if not input or input.hangoutPicker then return end
@@ -1280,6 +1349,7 @@ function renderRoom(id)
 	end
 	-- Last, so it ends up above the lines it describes: back-filling builds upwards.
 	messages:BackFillMessage("|cff6f6f6f---- earlier ----|r")
+	wakeLines()
 end
 
 -- Is this room in front of the player right now?
@@ -1357,6 +1427,7 @@ function UI.chat(roomId, name, class, text, t, mine)
 	end
 	if roomId == shownRoom then
 		messages:AddMessage(line, ns.R, ns.G, ns.B)
+		wakeLines()
 	end
 
 	local front = inFront(roomId)
@@ -1424,6 +1495,7 @@ function UI.window()
 	ns.db.minimized = false
 	if shownRoom ~= ns.Room.activeId() then renderRoom(ns.Room.activeId()) end
 	frame:Show()
+	wakeLines()
 	ns.db.shown = true
 	clearUnread(ns.Room.activeId())
 	UI.refresh()
@@ -1609,8 +1681,6 @@ ns.on("HANGOUT_LOGIN", function()
 	-- case it hadn't finished the first time.
 	C_Timer.After(3, UI.watchChatPickers)
 	C_Timer.After(12, UI.watchChatPickers)
-	UI.watchChatSlash()
-	C_Timer.After(12, UI.watchChatSlash)
 	C_Timer.After(2, function()
 		attachEmotePicker()
 		renderRoom(ns.Room.activeId())
