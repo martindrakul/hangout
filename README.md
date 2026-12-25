@@ -1,48 +1,51 @@
 # Hangout
 
-Chat rooms for you and your friends in WoW Forever that don't use custom chat channels.
+Your Battle.net group channels in a chat window, with Twitch Emotes, item links, tabs and fading, for WoW Forever.
 
-Right now, Forever's `/join` channels split people who are on different servers behind the scenes. Friends land in separate copies of the same channel, can't see each other, or can't reply. Hangout skips channels completely. Every line you type is sent straight to each friend in the room as a hidden whisper. Each person's copy of Hangout keeps the member list in sync with everyone else's.
+> **This is the 2.0 beta.** In 1.x, Hangout's rooms were its own, sent friend to friend as hidden whispers. In 2.0 the rooms are your Battle.net group channels. 1.2.4 stays the regular release, and going back to it finds your old rooms where you left them.
+
+Every line goes through Battle.net, so the whole group sees it in their normal game chat and in the Battle.net app, whether they have Hangout or not. Hangout is the window around it: a tab per channel, emotes as pictures, clickable links, unread badges, a minimize box, and lines that fade when it's quiet.
 
 ## Install
 
-Everyone in the group needs Hangout.
+Only you need Hangout. Friends without it still see every line in their own chat.
 
-- **CurseForge app (recommended):** search for Hangout, pick your WoW Forever install, and click Install. The app keeps it up to date.
-- **By hand:** put the `Hangout` folder in your Forever AddOns folder, usually `World of Warcraft\_forever_\Interface\AddOns\`, then restart the game or type `/reload`. Copies installed by hand don't update themselves.
+- **CurseForge app:** the 2.0 betas are uploaded as **Beta** files. In the app, right-click Hangout, choose **Release Type**, then **Beta**, and update.
+- **By hand:** put the `Hangout` folder in your Forever AddOns folder, usually `World of Warcraft\_forever_\Interface\AddOns\`, then restart the game. Copies installed by hand don't update themselves.
 
-Twitch Emotes v2 is optional. If you have it, emotes show up as pictures in the room.
+Twitch Emotes v2 is optional. If you have it, emotes show up as pictures in Hangout.
 
 ## Getting started
 
-1. One person creates the room: `/ho create Night Owls`
-2. They invite each friend: `/ho invite Moorwyn Stormgaard`. You can also target the friend and type `/ho invite`, or click **Invite** in the window, which fills in whoever you have targeted.
-3. The friend clicks **Join**. After that, anyone in the room can invite more people.
+1. Make a group in the Battle.net app (or join one), and give it a channel or two. In-game communities from the Communities window (J) work too.
+2. Log in. The first time, Hangout opens a tab for each group channel you already have in your chat, the ones in your chat channel list like `1. gbb - lol`. If you have none there, it opens all of them, up to eight.
+3. Press **+** on the tab strip to add another channel, or `/ho groups` to list them and `/ho add <name>` to add one.
 
-Membership is remembered. When you log in, Hangout finds whoever from the room is online by itself.
+Who's in the group is up to Battle.net: add and remove people in the app or the Communities window. A group with one channel is a tab under the group's name. A group with several gets one per channel, named with the group's short name, like **gbb - General** and **gbb - lol**. Your guild's own chat stays out of it.
 
 `/ho help` lists every command, grouped by what you're trying to do.
 
 ## Talking
 
 - `/ho` opens or closes the room. Type in the box at the bottom and press Enter. Sending steps back out of the box, like the normal chat box, so Enter opens it again for your next line. `/ho keeptyping on` keeps the cursor in the box instead.
-- `/hh your message` talks to the room from the normal chat box.
+- `/hh your message` talks to the room from the normal chat box. Typing in the channel's own chat number (`/3 hello`) works as well: it's the same channel.
 - **Slash commands work in the Hangout box.** `/wave`, `/sit`, `/reload`, `/w Name hi`, another addon's commands: anything that works in the normal chat box works here. Only lines that don't start with `/` are said in the room, so `/dance` dances rather than being typed out.
-- **Links:** click into the Hangout box, then shift-click an item, a quest in your quest log, or a link in chat. You can also type `/hh ` in normal chat and shift-click links there as usual. In the room, links can be clicked and show tooltips on hover. Quest links work too, because nothing goes through a server channel that could strip them.
+- **Links:** click into the Hangout box, then shift-click an item, a quest in your quest log, or a link in chat. You can also type `/hh ` in normal chat and shift-click links there as usual. In the room, links can be clicked and show tooltips on hover.
 - **Emote picker fix:** Twitch Emotes rebuilds your whole line when you pick an emote from its list, and gets it wrong when there's a slash command in front (`/hh hello guys :wav` loses the middle) or repeats your words when there isn't. Hangout repairs the line in its own box and in your normal chat boxes. `/ho emotefix off` if you'd rather it didn't.
-- **Emotes:** with Twitch Emotes v2 installed, type `:` in the Hangout box to get the same emote picker as in normal chat. Emote words show up as pictures for everyone in the room who has Twitch Emotes, animated ones included, and hovering one names it. Friends without it see the plain word.
+- **Emotes:** with Twitch Emotes v2 installed, type `:` in the Hangout box to get the same emote picker as in normal chat. Emote words show up as pictures for everyone who has Twitch Emotes, animated ones included, and hovering one names it. Friends without it see the plain word.
 - Key bindings: Options > Keybindings > AddOns > Hangout.
 
-## Several rooms
+## Tabs
 
-You can be in up to eight rooms at once, each with its own tab, members and history.
+Up to eight group channels at once, each with its own tab and history.
 
-- Click a tab to switch, or press **Tab** in the message box to cycle through them.
-- Press **+** on the tab strip to start another room, or use `/ho create <name>`.
-- `/ho rooms` lists them with who's online and what you haven't read. `/ho switch <room>` brings one to the front.
-- `/hh` and `/ho invite` always mean the room that's in front.
-- **Right-click a tab** to invite someone, see who's there, or leave that room.
-- Hover the window's title bar to see everyone in the room and who's online, or type `/ho who`.
+- Click a tab to switch, or press **Tab** in the message box to cycle through them. The game is asked to keep the channel in front up to date, the way the Communities window does.
+- Press **+** on the tab strip to add a group channel, or `/ho add <name>`. Part of the name will do, the channel's name too (`/ho add lol`).
+- **Right-click a tab** to see who's there or remove the tab. Removing a tab doesn't take you out of the group, and **+** brings it back.
+- `/ho rooms` lists your tabs with who's online and what you haven't read. `/ho switch <room>` brings one to the front.
+- `/hh` always means the tab that's in front.
+- Hover the window's title bar to see everyone in the group and who's online, or type `/ho who`. People on the Battle.net phone app count as online and show as mobile.
+- Lines from before you logged in, or from another PC, are read from the channel's recent history.
 
 ## Where it shows up
 
@@ -55,14 +58,14 @@ You can be in up to eight rooms at once, each with its own tab, members and hist
 
   Click the room name to bring that room to the front. Talk with `/hh your message`, or press `/ho` (or Enter) to open the chat box already pointed at the room. There's no timestamp of Hangout's own, so the line matches whatever your chat settings already do.
 
-A note on the numbers real channels have, like `[8. peepos]`: Hangout can't have one. Those come from the server's list of joined channels, and that list is the thing that breaks on Forever, which is the reason Hangout exists. The room name is the closest thing to it, and unlike a number it always points at the right room.
+When a group channel is already in your chat (it has a number, like `[1. gbb - lol]`), the game shows its lines there itself, so Hangout doesn't add a second copy, in inline mode or when copying lines to chat.
 
 ## The window
 
 - `/ho` opens and closes it. Drag the title bar to move it, the corner to resize it, and `/ho reset` puts it back in the middle.
 - **Minimize** (the `_` button) folds it into a small box. The box can be dragged anywhere, lights up when someone talks, and shows how many lines you haven't read. Click it to open the window again, or right-click to put it away entirely. `/ho min` does the same thing.
 - **Enter** opens the Hangout box when the room is where you last talked, the same way WoW reopens whichever channel you used last. Say something in say, guild, a whisper or anywhere else and the key goes straight back to normal chat, and putting the window away hands it back as well. `/ho enter off` if you'd rather keep Enter for normal chat always.
-- `/ho echo auto|always|never` decides whether lines are also copied into your main chat while you can't see the room. Copies read like a channel line, and the room name is clickable:
+- `/ho echo auto|always|never` decides whether lines are also copied into your main chat while you can't see the room. Channels that are in your chat already aren't copied, because the game shows them there. Copies read like a channel line, and the room name is clickable:
 
   ```
   [Night Owls] Boa Woa: raid at 8
@@ -90,7 +93,7 @@ The gear button in the title bar opens a small panel with everything in it, and 
 
 ## Fixing the channel mess
 
-- `/ho channels` lists every channel you're in.
+- `/ho chatchannels` lists every chat channel you're in.
 - `/ho cleanup name` shows which channels starting with "name" would be left (name1, name2, name510, ...). Then `/ho cleanup name confirm` leaves them. General, Trade and the other built-in channels are never touched.
 - `/ho fixchat` explains what to do when channels are greyed out and can't be selected. You rename a chat settings file while the game is closed.
 
@@ -100,13 +103,12 @@ The gear button in the title bar opens a small panel with everything in it, and 
 /ho                     show or hide the room
 /hh <message>           talk in the room
 /ho help                every command, grouped
-/ho create <name>       start a room
-/ho invite <First Last> invite someone (or target them)
-/ho who                 who's in the room and who's online
-/ho remove <First Last> take someone out of the room
-/ho leave [room]        leave a room
-/ho rooms               list your rooms
-/ho switch <room>       bring a room to the front
+/ho groups              every group channel you're in
+/ho add <name>          show a group channel as a tab
+/ho hide [tab]          stop showing a tab (you stay in the group)
+/ho who                 who's in the group and who's online
+/ho rooms               list your tabs
+/ho switch <room>       bring a tab to the front
 /ho mode window|inline  where room lines show up
 /ho window              open the window
 /ho min                 fold it into the small box
@@ -122,7 +124,7 @@ The gear button in the title bar opens a small panel with everything in it, and 
 /ho sound on|off
 /ho emotes on|off
 /ho emotefix on|off     repair lines the emote picker rebuilds wrongly
-/ho channels            list your chat channels
+/ho chatchannels        list your chat channels
 /ho cleanup <name>      leave broken channels starting with <name>
 /ho fixchat             help for greyed-out channels
 /ho reset               put the window back in the middle
@@ -132,7 +134,7 @@ The gear button in the title bar opens a small panel with everything in it, and 
 
 ## Limits
 
-- Friends need to be on the same faction. Forever keeps Horde and Alliance chat apart.
-- **Boss fights, battlegrounds and arenas:** WoW itself can block addons from sending messages during an encounter and inside instanced PvP. Hangout always tries anyway and only backs off when the server actually refuses, so whatever the block doesn't cover still gets through. When it is refused, your lines wait and go out when the fight or the match ends, and lines from friends outside still arrive, so you can read but not reply. Your member list stays as it was rather than emptying out, because the silence is the block's, not theirs. Nothing Hangout can do about that part: the block is the game's.
-- Trial and Veteran accounts can't send addon messages, so they can read but not talk.
-- Friends who log in show up after a few seconds. If someone doesn't, typing in the room makes Hangout check on them again. Otherwise it checks every 5 minutes.
+- **Boss fights, battlegrounds and arenas:** the game hides group chat from addons and won't let them post. The conversation keeps going in your chat tab, if the channel is in your chat. Lines you type in Hangout wait and go out when the fight or match ends, and Hangout tells you the channel's chat number so you can send one right away from normal chat (`/3 text`). When it ends, Hangout reads what it missed from the group's history and catches up.
+- Each message can be up to 255 characters. Longer lines go out as several messages, split between words and never inside a link.
+- Making groups, inviting and removing people happens in the Battle.net app or the Communities window (J), not in Hangout.
+- Friends still on Hangout 1.x don't see these lines in their Hangout window, only in their chat (if they have the channel there).

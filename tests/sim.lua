@@ -1,8 +1,8 @@
--- Offline simulation of several WoW clients running Hangout, talking through a fake
--- server that routes addon whispers. Run: lua5.1 sim.lua /path/to/Hangout
+-- Offline simulation of several WoW clients running Hangout, talking through fake
+-- Battle.net groups (C_Club). Run: lua5.1 sim.lua /path/to/Hangout
 
 local ADDON_DIR = arg[1] or "../Hangout"
-local FILES = { "Core.lua", "Comm.lua", "Room.lua", "UI.lua", "Channels.lua", "Commands.lua" }
+local FILES = { "Core.lua", "Room.lua", "UI.lua", "Channels.lua", "Commands.lua" }
 
 ---------------------------------------------------------------- clock & timers
 local clock = 1000
@@ -41,22 +41,97 @@ local function deliver(client, event, ...)
 	schedule(clock + 0.05, function() client.fire(event, unpack(args)) end)
 end
 
-function server.send(from, prefix, text, kind, target, logged)
-	assert(kind == "WHISPER", "only whispers expected, got " .. tostring(kind))
-	assert(#text <= 255, "addon message too long: " .. #text)
-	assert(#prefix <= 16, "prefix too long")
-	if from.lockdown then return 11 end
-	if from.trial then return 9 end
-	local to = clients[target:lower()]
-	server.log[#server.log + 1] = { from = from.name, to = target, text = text }
-	if not to or not to.online then
-		deliver(from, "CHAT_MSG_SYSTEM", ("No player named '%s' is currently playing."):format(target))
-		return 0
+---------------------------------------------------------------- Battle.net groups
+-- What the game hands addons instead of the real thing during a boss fight or battleground.
+local SECRET = setmetatable({}, { __tostring = function() return "<secret>" end })
+local groups = { clubs = {}, seq = 0 }
+local CLASS_IDS = { WARRIOR = 1, MAGE = 8 }
+
+-- streams: { { streamId, name, streamType }, ... }
+local function newClub(id, name, short, clubType, streams)
+	local cl = { id = id, name = name, short = short, clubType = clubType, streams = {}, order = {}, members = {}, messages = {} }
+	for _, st in ipairs(streams) do
+		cl.streams[st[1]] = { id = st[1], name = st[2], streamType = st[3] or 0 }
+		cl.order[#cl.order + 1] = st[1]
+		cl.messages[st[1]] = {}
 	end
-	if to.prefixes[prefix] then
-		deliver(to, logged and "CHAT_MSG_ADDON_LOGGED" or "CHAT_MSG_ADDON", prefix, text, "WHISPER", from.name, to.name, 0, 0, "", 0)
+	groups.clubs[id] = cl
+	return cl
+end
+
+-- key: the player's lower-case character name (their client may log in later);
+-- shown: the name the group shows for them (a BattleTag name in Battle.net groups).
+local function joinClub(cl, key, shown, class)
+	cl.members[#cl.members + 1] = { key = key, memberId = #cl.members + 1, name = shown, class = class }
+end
+
+local function leaveClub(cl, key)
+	for i, m in ipairs(cl.members) do
+		if m.key == key then table.remove(cl.members, i) return end
 	end
-	return 0
+end
+
+local function memberOf(cl, key)
+	for _, m in ipairs(cl.members) do if m.key == key then return m end end
+	return nil
+end
+
+local function presenceOf(m)
+	local c = clients[m.key]
+	if not c or not c.online then return 3 end
+	return c.mobile and 2 or 1
+end
+
+-- A line said in a group: everyone online in it hears of it (CLUB_MESSAGE_ADDED), and
+-- those with the channel in a chat tab see it there too.
+function groups.post(cl, streamId, m, text)
+	groups.seq = groups.seq + 1
+	local msg = {
+		epoch = (1800000000 + math.floor(clock)) * 1000000 + groups.seq, position = groups.seq,
+		memberId = m.memberId, content = text,
+	}
+	table.insert(cl.messages[streamId], msg)
+	for _, other in ipairs(cl.members) do
+		local to = clients[other.key]
+		if to and to.online then
+			if not to.noClubEvents then
+				local id = { epoch = msg.epoch, position = msg.position }
+				schedule(clock + (to.clubDelay or 0.05), function() to.fire("CLUB_MESSAGE_ADDED", cl.id, streamId, id) end)
+			end
+			local num = to.chatChannels and to.chatChannels[cl.id .. ":" .. streamId]
+			if num then
+				schedule(clock + 0.05, function()
+					to.fire("CHAT_MSG_COMMUNITIES_CHANNEL", to.lockdown and SECRET or text, m.name, "",
+						num .. ". " .. (cl.short or cl.name), "", "", 0, num, "Community:" .. cl.id .. ":" .. streamId,
+						0, 0, "", m.key == to.key and to.bnId or 77)
+				end)
+			end
+		end
+	end
+	return msg
+end
+
+-- Tell everyone online in a group that something about it changed.
+function groups.changed(cl, event)
+	for _, m in ipairs(cl.members) do
+		local to = clients[m.key]
+		if to and to.online then deliver(to, event, cl.id) end
+	end
+end
+
+-- Someone came online or went away: the others in their groups are told.
+function groups.presence(client)
+	for _, cl in pairs(groups.clubs) do
+		local m = memberOf(cl, client.key)
+		if m then
+			for _, other in ipairs(cl.members) do
+				local to = clients[other.key]
+				if to and to ~= client and to.online then
+					deliver(to, "CLUB_MEMBER_PRESENCE_UPDATED", cl.id, m.memberId, presenceOf(m))
+				end
+			end
+		end
+	end
 end
 
 ---------------------------------------------------------------- frame stubs
@@ -117,7 +192,7 @@ end
 
 ---------------------------------------------------------------- client factory
 local function newClient(first, last, class, withTE, seed)
-	local c = { withTE = withTE, name = first .. " " .. last, online = true, lockdown = false, instance = false,
+	local c = { withTE = withTE, name = first .. " " .. last, class = class, online = true, lockdown = false, instance = false,
 		prefixes = {}, registered = {}, filters = {}, printed = {}, overrides = {}, frames = {} }
 	c.key = c.name:lower()
 	clients[c.key] = c
@@ -232,14 +307,138 @@ local function newClient(first, last, class, withTE, seed)
 	}
 	env.C_ChatInfo = {
 		RegisterAddonMessagePrefix = function(p) c.prefixes[p] = true return 0 end,
-		SendAddonMessage = function(p, text, kind, target) return server.send(c, p, text, kind, target, false) end,
-		SendAddonMessageLogged = function(p, text, kind, target)
-			if c.loggedBroken then return 0 end -- accepted, never delivered
-			return server.send(c, p, text, kind, target, true)
+		SendAddonMessage = function() error("Hangout shouldn't send addon messages any more") end,
+		SendAddonMessageLogged = function() error("Hangout shouldn't send addon messages any more") end,
+		InChatMessagingLockdown = function() return c.lockdown end,
+	}
+	env.issecretvalue = function(v) return v == SECRET end
+	env.C_CreatureInfo = {
+		GetClassInfo = function(id)
+			for file, cid in pairs(CLASS_IDS) do if cid == id then return { classFile = file } end end
 		end,
-		InChatMessagingLockdown = function()
-			if c.lockdownFlag ~= nil then return c.lockdownFlag end
-			return c.lockdown
+	}
+	env.GetChannelName = function(name)
+		local key = type(name) == "string" and name:match("^Community:(.+)$")
+		return key and c.chatChannels and c.chatChannels[key] or 0
+	end
+	c.bnId = #(function() local n = {} for k in pairs(clients) do n[#n + 1] = k end return n end)() + 100
+	env.BNGetInfo = function() return c.bnId, "Tag#1234" end
+	c.historyAsked, c.sent, c.secretReads, c.historyRequests = {}, {}, {}, 0
+	local function memberInfo(cl, m)
+		return {
+			memberId = m.memberId, name = m.name, isSelf = m.key == c.key, presence = presenceOf(m),
+			classID = CLASS_IDS[m.class], clubType = cl.clubType,
+		}
+	end
+	local function infoFor(cl, msg)
+		local m
+		for _, x in ipairs(cl.members) do if x.memberId == msg.memberId then m = x end end
+		m = m or { memberId = msg.memberId, name = "Someone Gone", key = "?" }
+		return {
+			messageId = { epoch = msg.epoch, position = msg.position }, content = msg.content,
+			author = memberInfo(cl, m), destroyed = false, edited = false,
+		}
+	end
+	local function myClub(clubId)
+		local cl = groups.clubs[clubId]
+		if cl and memberOf(cl, c.key) then return cl end
+		return nil
+	end
+	local api = {
+		GetSubscribedClubs = function()
+			local out = {}
+			for _, cl in pairs(groups.clubs) do
+				if memberOf(cl, c.key) then
+					out[#out + 1] = { clubId = cl.id, name = cl.name, shortName = cl.short, clubType = cl.clubType, memberCount = #cl.members }
+				end
+			end
+			table.sort(out, function(a, b) return a.clubId < b.clubId end)
+			return out
+		end,
+		GetStreams = function(clubId)
+			local cl, out = myClub(clubId), {}
+			if not cl then return out end
+			for _, sid in ipairs(cl.order) do
+				local st = cl.streams[sid]
+				out[#out + 1] = { streamId = sid, name = st.name, streamType = st.streamType }
+			end
+			return out
+		end,
+		GetClubMembers = function(clubId)
+			local cl, out = myClub(clubId), {}
+			for _, m in ipairs(cl and cl.members or {}) do out[#out + 1] = m.memberId end
+			return out
+		end,
+		GetMemberInfo = function(clubId, memberId)
+			local cl = myClub(clubId)
+			for _, m in ipairs(cl and cl.members or {}) do
+				if m.memberId == memberId then return memberInfo(cl, m) end
+			end
+		end,
+		GetMessageInfo = function(clubId, streamId, id)
+			local cl = myClub(clubId)
+			for _, msg in ipairs(cl and cl.messages[streamId] or {}) do
+				if msg.epoch == id.epoch and msg.position == id.position then return infoFor(cl, msg) end
+			end
+		end,
+		-- Like the game: nothing is known about a channel's history until someone asks.
+		GetMessageRanges = function(clubId, streamId)
+			local cl = myClub(clubId)
+			local list = cl and cl.messages[streamId] or {}
+			if not c.historyAsked[clubId .. ":" .. streamId] or #list == 0 then return {} end
+			return { {
+				oldestMessageId = { epoch = list[1].epoch, position = list[1].position },
+				newestMessageId = { epoch = list[#list].epoch, position = list[#list].position },
+			} }
+		end,
+		GetMessagesBefore = function(clubId, streamId, newest, count)
+			local cl, out = myClub(clubId), {}
+			for _, msg in ipairs(cl and cl.messages[streamId] or {}) do
+				if msg.epoch < newest.epoch or (msg.epoch == newest.epoch and msg.position <= newest.position) then
+					out[#out + 1] = infoFor(cl, msg)
+				end
+			end
+			while #out > count do table.remove(out, 1) end
+			return out
+		end,
+	}
+	-- The functions the game marks as hidden during a fight: count any read, hand back a secret.
+	env.C_Club = {}
+	for name, fn in pairs(api) do
+		env.C_Club[name] = function(...)
+			if c.lockdown then
+				c.secretReads[name] = (c.secretReads[name] or 0) + 1
+				return SECRET
+			end
+			return fn(...)
+		end
+	end
+	env.C_Club.RequestMoreMessagesBefore = function(clubId, streamId)
+		c.historyRequests = c.historyRequests + 1
+		c.historyAsked[clubId .. ":" .. streamId] = true
+		deliver(c, "CLUB_MESSAGE_HISTORY_RECEIVED", clubId, streamId, {}, {})
+		return false
+	end
+	env.C_Club.SendMessage = function(clubId, streamId, text)
+		if c.lockdown then error("Chat is restricted during this fight") end
+		if c.refuseSend then error("Battle.net is unavailable") end
+		assert(#text <= 255, "group message too long: " .. #text)
+		local cl = myClub(clubId)
+		if not cl then error("You aren't a member of that community") end
+		c.sent[#c.sent + 1] = text
+		groups.post(cl, streamId, memberOf(cl, c.key), text)
+	end
+	env.C_Club.FocusStream = function(clubId, streamId) c.focused = clubId .. ":" .. streamId return true end
+	env.C_Club.UnfocusStream = function() c.focused = nil end
+	env.MenuUtil = {
+		CreateContextMenu = function(owner, build)
+			local menu = { owner = owner, items = {} }
+			local root = {
+				CreateTitle = function(_, text) menu.items[#menu.items + 1] = { text = text, title = true } end,
+				CreateButton = function(_, text, fn) menu.items[#menu.items + 1] = { text = text, fn = fn } end,
+			}
+			build(owner, root)
+			c.menu = menu
 		end,
 	}
 	env.ChatFrameUtil = {
@@ -334,21 +533,6 @@ local function spyChat(c)
 	end
 end
 
--- Click Join (or No thanks) on the invite prompt, the way a player does.
-local function clickJoin(c)
-	local f = c.env.HangoutInviteFrame
-	assert(f and f:IsShown(), "no invite prompt is showing for " .. c.name)
-	local d = f.data
-	f.yes._scripts.OnClick()
-	return d
-end
-
-local function clickDecline(c)
-	local f = c.env.HangoutInviteFrame
-	assert(f and f:IsShown(), "no invite prompt is showing for " .. c.name)
-	f.no._scripts.OnClick()
-end
-
 local function lastGotIn(c, roomName)
 	local r = c.ns.Room.byName(roomName)
 	if not r then return nil end
@@ -359,14 +543,11 @@ local function lastGotIn(c, roomName)
 end
 
 local function lastGot(c) return c.got[#c.got] end
-local function rosterKeys(c)
-	local r = c.ns.Room.get()
-	if not r then return "(no room)" end
-	local keys = {}
-	for k, e in pairs(r.roster) do keys[#keys + 1] = k .. (e.g and "(gone)" or "") end
-	table.sort(keys)
-	return table.concat(keys, ", ")
+local function roomId(c, name)
+	local r = c.ns.Room.byName(name)
+	return r and r.id
 end
+local function say(c, roomName, text) c.ns.Room.say(text, roomId(c, roomName)) end
 
 local passed, failed = 0, 0
 local function check(cond, label)
@@ -375,12 +556,42 @@ local function check(cond, label)
 end
 
 ---------------------------------------------------------------- scenarios
+local function countGot(c, text, from)
+	local n = 0
+	for i = (from or 0) + 1, #c.got do if c.got[i].text == text then n = n + 1 end end
+	return n
+end
+local function noted(c, text)
+	for _, n in ipairs(c.notes) do if n:find(text, 1, true) then return true end end
+	return false
+end
+local function said(c, text, lines)
+	for i = 1, lines or 6 do
+		if (c.chat._lines[i] or ""):find(text, 1, true) then return true end
+	end
+	return false
+end
+
+-- The Battle.net group "Vincit Omnia Veritas" (short name gbb) has two channels; Night
+-- Owls is an in-game community with one; the guild's own chat must stay out of Hangout.
+local GBB = newClub(101, "Vincit Omnia Veritas", "gbb", 0, { { 1, "General" }, { 2, "lol" } })
+local OWLS = newClub(202, "Night Owls", "", 1, { { 1, "General" } })
+local GUILD = newClub(303, "Stormwind Regulars", "", 2, { { 1, "Guild", 1 }, { 2, "Officer", 2 } })
+joinClub(GBB, "moorwyn stormgaard", "Moorwyn", "MAGE")
+joinClub(GBB, "ironfist dawncrusher", "Ironfist", "WARRIOR")
+joinClub(GBB, "lyra brightwater", "Lyra", "MAGE")
+joinClub(OWLS, "moorwyn stormgaard", "Moorwyn Stormgaard", "MAGE")
+joinClub(OWLS, "lyra brightwater", "Lyra Brightwater", "MAGE")
+joinClub(GUILD, "moorwyn stormgaard", "Moorwyn Stormgaard", "MAGE")
+groups.post(OWLS, 1, OWLS.members[2], "see you all tonight")   -- said before anyone logged in
+local OWL_NAME, GEN_NAME, LOL_NAME = "Night Owls", "gbb - General", "gbb - lol"
+
 print("setup: three friends log in")
 local A = newClient("Moorwyn", "Stormgaard", "MAGE")
 local B = newClient("Ironfist", "Dawncrusher", "WARRIOR", true)
 local C = newClient("Lyra", "Brightwater", "MAGE")
 for _, c in ipairs({ A, B, C }) do spyChat(c) end
-advance(10)
+advance(12)
 
 print("the addon keeps itself to itself")
 -- A local that gets defined after its first use quietly becomes a global, which then
@@ -396,58 +607,105 @@ for _, name in ipairs(A.newGlobals) do
 	if not ALLOWED_GLOBALS[name] then strays[#strays + 1] = name end
 end
 check(#strays == 0, "no stray globals: " .. (#strays > 0 and table.concat(strays, ", ") or "none"))
+check(next(A.prefixes) == nil, "no addon-message prefix: nothing goes through addon whispers any more")
 
-print("logged self-test")
-check(A.ns.Comm.usingLogged(), "logged addon messages detected as working")
+print("your group channels become tabs")
+check(A.ns.Room.count() == 3, ("A has a tab for each of the 3 group channels (%d)"):format(A.ns.Room.count()))
+check(A.ns.Room.byName(GEN_NAME) and A.ns.Room.byName(LOL_NAME), "a group with two channels shows as gbb - General and gbb - lol")
+check(A.ns.Room.byName(OWL_NAME) ~= nil, "a community with one channel goes by its own name")
+local guildTab = false
+for _, r in ipairs(A.ns.Room.ordered()) do if r.clubId == 303 then guildTab = true end end
+check(not guildTab, "the guild's own chat isn't one of them")
+check(B.ns.Room.count() == 2 and C.ns.Room.count() == 3, "everyone gets the channels they're in")
+local toldTabs = false
+for _, l in ipairs(A.chat._lines) do if l:find("group channels are tabs now", 1, true) then toldTabs = true end end
+check(toldTabs, "and is told which")
+check(A.ns.Room.get().name == OWL_NAME, "the first tab is in front")
+check(A.focused == "202:1", "and the game is asked to keep that channel fresh")
+check(A.ns.Room.get(A.ns.Room.byName(GEN_NAME).id).bnet and not A.ns.Room.get().bnet,
+	"Battle.net groups are told apart from in-game communities")
 
-print("A creates a room and invites B and C")
-slash(A, "HANGOUT", "create Night Owls")
-check(A.ns.Room.get() and A.ns.Room.get().name == "Night Owls", "room created")
-slash(A, "HANGOUT", "invite ironfist dawncrusher")
+print("only the channels you already have in your chat, when you have some")
+joinClub(GBB, "quinn halloway", "Quinn", "MAGE")
+joinClub(OWLS, "quinn halloway", "Quinn Halloway", "MAGE")
+local Q = newClient("Quinn", "Halloway", "MAGE")
+Q.chatChannels = { ["101:2"] = 1 }     -- "1. gbb - lol", like in the chat channel list
+spyChat(Q)
+advance(12)
+check(Q.ns.Room.count() == 1 and Q.ns.Room.get().name == LOL_NAME, "Quinn starts with just gbb - lol")
+Q.menu = nil
+Q.ns.UI.addMenu()
+check(Q.menu and #Q.menu.items == 3, "and + offers the other two")
+Q.online = false
+groups.presence(Q)
 advance(1)
-check(B.env.HangoutInviteFrame and B.env.HangoutInviteFrame:IsShown(), "B sees invite prompt")
-clickJoin(B)
-advance(2)
-C.target = { "Lyra", "Brightwater" }
-A.target = { "Lyra", "Brightwater" }
-slash(A, "HANGOUT", "invite")
-advance(1)
-local d = clickJoin(C)
-advance(3)
-print("    A roster: " .. rosterKeys(A))
-print("    B roster: " .. rosterKeys(B))
-print("    C roster: " .. rosterKeys(C))
-check(rosterKeys(A) == rosterKeys(B) and rosterKeys(B) == rosterKeys(C), "member lists match everywhere")
-check(A.ns.Room.onlineCount() == 2 and B.ns.Room.onlineCount() == 2 and C.ns.Room.onlineCount() == 2, "everyone sees 2 friends online")
 
-print("chat with an item link, a quest link and a long text (forces chunks)")
+print("lines from before you logged in")
+local owlHistory = C.ns.Room.history(C.ns.Room.byName(OWL_NAME).id)
+check(#owlHistory == 1 and owlHistory[1].x == "see you all tonight", "the channel's recent history is read in")
+check(owlHistory[1].n == "Lyra Brightwater" and owlHistory[1].me, "with who said it, and that it was you")
+check(A.historyRequests <= 3, ("each channel's history is asked for once at login (%d asks)"):format(A.historyRequests))
+local asks = A.historyRequests
+advance(300)
+check(A.historyRequests == asks, "and an empty channel isn't asked about over and over")
+
+print("talking: the line goes through Battle.net to everyone in the group")
+for _, c in ipairs({ A, B, C }) do c.ns.UI.selectRoom(c.ns.Room.byName(GEN_NAME).id) end
+check(A.focused == "101:1", "switching tabs moves the game's attention to that channel")
+local mark = #A.got
+slash(A, "HANGOUTSAY", "hello gbb")
+advance(1)
+check(A.sent[#A.sent] == "hello gbb", "it went out as a group message")
+check(lastGotIn(B, GEN_NAME).text == "hello gbb" and lastGotIn(C, GEN_NAME).text == "hello gbb", "B and C get it")
+check(lastGotIn(B, GEN_NAME).name == "Moorwyn", "under the name the group knows A by")
+check(countGot(A, "hello gbb", mark) == 1 and lastGotIn(A, GEN_NAME).mine, "A sees their own line once, when Battle.net has it")
+check(lastGotIn(C, OWL_NAME) == nil, "and it stays in its own channel")
+
+print("an item link, a quest link and a long line (sent in pieces)")
 local link = "|cff1eff00|Hitem:2589::::::::12:::::::|h[Linen Cloth]|h|r"
 local quest = "|cffffff00|Hquest:176:10|h[Wanted: \"Hogger\"]|h|r"
 local long = "hey " .. link .. " and " .. quest .. " " .. string.rep("blah ", 80) .. " Kappa ünïcödé ✓ end"
+mark = #C.got
 slash(A, "HANGOUTSAY", long)
-advance(1)
-check(lastGot(B) and lastGot(B).text == long, "B got the exact text (" .. #long .. " bytes)")
-check(lastGot(C) and lastGot(C).text == long, "C got the exact text")
-check(lastGot(A) and lastGot(A).mine, "A sees own line")
+advance(2)
+local pieces = {}
+for i = mark + 1, #C.got do pieces[#pieces + 1] = C.got[i].text end
+check(#pieces >= 2, ("a long line goes out as %d messages"):format(#pieces))
+check(table.concat(pieces, " ") == (long:gsub("%s+", " ")), "which put together are what was typed")
+local whole = 0
+for _, piece in ipairs(pieces) do
+	if piece:find(link, 1, true) then whole = whole + 1 end
+	if piece:find(quest, 1, true) then whole = whole + 1 end
+end
+check(whole == 2, "the links aren't cut in half")
+-- Put the cut right inside "[Linen Cloth]": the space in the name is where a plain split would fall.
+local head = "|cff1eff00|Hitem:2589::::::::12:::::::|h[Linen"
+local filler = string.rep("x", 250 - #head - 3)
+mark = #C.got
+slash(A, "HANGOUTSAY", filler .. " " .. link .. " after")
+advance(2)
+local intact = false
+for i = mark + 1, #C.got do if C.got[i].text:find(link, 1, true) then intact = true end end
+check(intact, "even a link that falls right where the line is cut")
 
 print("Twitch Emotes-style filter on B")
 B.env.ChatFrameUtil.AddMessageEventFilter("CHAT_MSG_CHANNEL", function(_, _, msg, ...)
 	return false, (msg:gsub("peepoHappy", "|TInterface\\AddOns\\TwitchEmotes\\peepoHappy.tga:28:28|t")), ...
 end)
-local before = #B.env.HangoutFrame._lines
 slash(C, "HANGOUTSAY", "gg peepoHappy")
 advance(1)
-local rendered = B.env.HangoutFrame._lines
-local found = false
--- lines are stored on the message pane object, not the main frame; scan all objects' lines via chat echo
-for _, l in ipairs(B.got) do if l.text == "gg peepoHappy" then found = true end end
-check(found, "B received C's line")
+check(lastGot(B).text == "gg peepoHappy", "B received C's line")
 local drew = false
 for _, l in ipairs(B.pane._lines) do if l:find("peepoHappy.tga:28:28|t", 1, true) then drew = true end end
 check(drew, "B's window shows the emote picture")
 local rawOnA = false
 for _, l in ipairs(A.pane._lines) do if l:find("gg peepoHappy", 1, true) then rawOnA = true end end
 check(rawOnA, "A (no emote addon) shows the plain word")
+local namePlain = false
+for _, l in ipairs(A.pane._lines) do
+	if l:find("Lyra", 1, true) and not l:find("|Hplayer:Lyra", 1, true) then namePlain = true end
+end
+check(namePlain, "a Battle.net name isn't made a character link (it isn't one)")
 
 print("window closed: echo to main chat + sound")
 A.ns.UI.hide()
@@ -457,7 +715,7 @@ local sounds = A.sounds or 0
 slash(B, "HANGOUTSAY", "you there?")
 advance(1)
 check(#A.chat._lines == echoed + 1, "one line copied to main chat")
-check(A.chat._lines[1]:find("[Night Owls]", 1, true) and A.chat._lines[1]:find("Ironfist Dawncrusher", 1, true),
+check(A.chat._lines[1]:find("[" .. GEN_NAME .. "]", 1, true) and A.chat._lines[1]:find("Ironfist", 1, true),
 	"copied as a channel line: [room] name: message")
 check(A.chat._lines[1]:find("|Hhangout:", 1, true) ~= nil, "the room name is a link back to the room")
 check((A.sounds or 0) == sounds + 1, "whisper sound played once")
@@ -497,183 +755,263 @@ check(lastGot(B).text == tricky, "stored text is what was sent")
 check(B.picker and B.picker.box == B.env.HangoutInputBox and B.picker.settings.activationChar == ":", "emote picker attached to B's Hangout box")
 check(A.picker == nil, "no picker when Twitch Emotes isn't installed")
 
-print("C goes offline; A talks")
+print("who's online comes from Battle.net")
+local genA = A.ns.Room.byName(GEN_NAME).id
+local owlA = A.ns.Room.byName(OWL_NAME).id
+check(A.ns.Room.isOnline("lyra", genA) and A.ns.Room.isOnline("ironfist", genA), "A sees Lyra and Ironfist online in gbb")
+check(A.ns.Room.onlineCount(genA) == 2, "two friends online (Quinn is offline)")
 C.online = false
-advance(200)
-slash(A, "HANGOUTSAY", "anyone?")
-advance(2)
-check(not A.ns.Room.isOnline("lyra brightwater"), "A marks C offline (heartbeat timeout / not-found)")
-local leaked = false
-for _, l in ipairs(A.chat._lines) do if l:find("No player named", 1, true) then leaked = true end end
-check(not leaked, "'No player named' spam stays out of A's chat")
+groups.presence(C)
+advance(1)
+check(not A.ns.Room.isOnline("lyra", genA), "Lyra logging off shows straight away")
+check(not A.ns.Room.isOnline("lyra brightwater", owlA), "in every group she's in")
+B.mobile = true
+groups.presence(B)
+advance(1)
+local ironfist
+for _, m in ipairs(A.ns.Room.members(genA)) do if m.key == "ironfist" then ironfist = m end end
+check(ironfist and ironfist.online and ironfist.mobile, "someone on the Battle.net phone app counts as online, on mobile")
+check(ironfist and ironfist.class == "WARRIOR", "with their class colour")
+slash(A, "HANGOUT", "who")
+check(said(A, "(mobile)") and said(A, "(offline)") and said(A, "(you)"), "/ho who says who's on mobile, offline, and which is you")
+C.online, B.mobile = true, false
+groups.presence(C)
+groups.presence(B)
+advance(1)
+check(A.ns.Room.isOnline("lyra", genA), "and back again")
 
-print("C comes back")
-C.online = true
-C.fire("PLAYER_LOGIN")
-advance(10)
-check(A.ns.Room.isOnline("lyra brightwater") and B.ns.Room.isOnline("lyra brightwater"), "A and B see C online again")
-
-print("boss-fight lockdown on A")
+print("boss fight: the game hides group chat from addons")
+A.chatChannels = { ["101:1"] = 3 }
+A.notes = {}
 A.lockdown = true
+local heardMark = #A.got
+slash(B, "HANGOUTSAY", "heal me")
+advance(1)
+check(lastGotIn(B, GEN_NAME).text == "heal me", "B's line goes out as usual")
+check(countGot(A, "heal me", heardMark) == 0, "A's Hangout can't read it yet")
+check(noted(A, "keeps going in your chat tab"), "and says the conversation carries on in the chat tab")
 slash(A, "HANGOUTSAY", "pulling now")
 advance(3)
-check(not (lastGot(B).text == "pulling now"), "nothing sent during lockdown")
+check(lastGotIn(B, GEN_NAME).text ~= "pulling now", "A's own line waits")
+check(A.ns.Room.queued() == 1, "one line waiting")
+check(noted(A, "/3"), "and A is told it can go out right away with /3 in normal chat")
+A.ns.UI.refresh()
+A.ns.Room.members(genA)
+A.ns.Room.available()
+slash(A, "HANGOUT", "groups")
+slash(A, "HANGOUT", "who")
+slash(A, "HANGOUT", "status")
+local reads = {}
+for name, n in pairs(A.secretReads) do reads[#reads + 1] = name .. " x" .. n end
+check(#reads == 0, "Hangout doesn't read what the game hides, even when asked who's here (" ..
+	(#reads > 0 and table.concat(reads, ", ") or "none") .. ")")
+check(said(A, "Moorwyn", 12), "/ho who still answers from what it knew before the fight")
 A.lockdown = false
 advance(2)
-check(lastGot(B).text == "pulling now", "queued line goes out after lockdown")
+check(lastGotIn(B, GEN_NAME).text == "pulling now", "the waiting line goes out when the fight ends")
+check(countGot(A, "heal me", heardMark) == 1, "and A catches up on what it missed, once")
+check(noted(A, "Anything you typed has gone out"), "and is told the line went out")
+check(A.ns.Room.queued() == 0, "nothing left waiting")
 
-print("a restricted-chat flag on its own doesn't stop us")
-C.lockdownFlag = true      -- the client says chat is restricted...
-C.lockdown = false         -- ...but the server still takes our whispers
-C.notes = {}
-slash(C, "HANGOUTSAY", "can you hear me")
+print("a fight shorter than a second still catches up")
+heardMark = #A.got
+A.lockdown = true
+slash(B, "HANGOUTSAY", "quick one")
+advance(0.3)
+A.lockdown = false
 advance(2)
-local heardIn = C.ns.Room.get().name
-check(lastGotIn(A, heardIn) and lastGotIn(A, heardIn).text == "can you hear me",
-	"the line goes out when the server allows it")
-local complained = false
-for _, n in ipairs(C.notes) do if n:find("blocking addon chat", 1, true) then complained = true end end
-check(not complained, "and nothing is claimed to be blocked")
-C.lockdownFlag = nil
+check(countGot(A, "quick one", heardMark) == 1, "the hidden line shows up afterwards")
 
-print("held lines go out the moment the block lifts")
-C.lockdown = true
-C.notes = {}
-local heldMark = #A.got
-slash(C, "HANGOUTSAY", "held line")
-advance(6)
-check(C.ns.Comm.lockedOut, "we know we are blocked")
-check(#A.got == heldMark, "and nothing reached anyone yet")
-C.lockdown = false
-C.fire("PLAYER_REGEN_ENABLED")
-advance(1)
-check(not C.ns.Comm.lockedOut, "the block clears without waiting out the retry")
-local heldRoom = C.ns.Room.get().name
-check(lastGotIn(A, heldRoom) and lastGotIn(A, heldRoom).text == "held line", "and the held line went out")
-local toldBack = false
-for _, n in ipairs(C.notes) do if n:find("gone out", 1, true) then toldBack = true end end
-check(toldBack, "and we are told it did")
-
-print("a chat block doesn't empty the room")
-C.lockdown, A.lockdown = true, true
-slash(C, "HANGOUTSAY", "anyone there")
-advance(6)
-check(C.ns.Comm.lockedOut, "C knows the game is refusing its messages")
-local withA = C.ns.Room.activeId()
-advance(220)   -- well past the 150s silence timeout
-check(C.ns.Room.isOnline("moorwyn stormgaard", withA), "friends stay online while we are the ones who cannot talk")
-C.lockdown, A.lockdown = false, false
-advance(10)
-check(C.ns.Room.isOnline("moorwyn stormgaard", withA), "and still afterwards")
-
-print("the earlier marker sits above the lines it describes")
-C.ns.UI.window()
-C.pane._lines = {}
-C.ns.UI.selectRoom(withA)
-local lines = C.pane._lines
-check(#lines > 1, "history was drawn")
-check((lines[#lines] or ""):find("earlier", 1, true) ~= nil, "the marker is the oldest line, not buried in the middle")
-
-print("chat lockdown explains itself properly")
+print("a battleground says so")
 C.notes = {}
 C.lockdown, C.instance, C.instanceType = true, true, "pvp"
 slash(C, "HANGOUTSAY", "go left")
 advance(3)
 local lockNote = C.notes[#C.notes] or ""
-check(lockNote:find("battleground", 1, true) ~= nil, "a battleground says so, not 'this encounter'")
-check(lockNote:find("when the match ends", 1, true) ~= nil, "and says when the line goes out")
+check(lockNote:find("battleground", 1, true) ~= nil, "a battleground says so, not 'this fight'")
+check(lockNote:find("goes out when it ends", 1, true) ~= nil, "and says when the line goes out")
 local noteCount = #C.notes
 slash(C, "HANGOUTSAY", "go right")
 advance(3)
 check(#C.notes == noteCount, "and it is not repeated for every line")
 C.instanceType = "raid"
-C.ns.Room.get()
 advance(70)
 C.notes = {}
-C.ns.Comm.lockedOut = false
 slash(C, "HANGOUTSAY", "pulling")
 advance(3)
 check((C.notes[#C.notes] or ""):find("during this fight", 1, true) ~= nil, "a raid encounter says the fight instead")
 C.lockdown, C.instance, C.instanceType = false, false, nil
 advance(3)
+check(C.sent[#C.sent - 2] == "go left" and C.sent[#C.sent - 1] == "go right" and C.sent[#C.sent] == "pulling",
+	"the waiting lines go out in the order they were typed")
 
-print("inside an instance (throttled prefixes)")
-A.instance = true
-for i = 1, 12 do slash(A, "HANGOUTSAY", "spam " .. i) end
-advance(30)
-check(lastGot(B).text == "spam 12" and lastGot(C).text == "spam 12", "all 12 lines arrive in order, paced")
-A.instance = false
-
-print("A removes C")
-slash(A, "HANGOUT", "remove lyra brightwater")
-advance(3)
-check(C.ns.Room.get() == nil, "C's copy leaves the room")
-check(rosterKeys(B):find("lyra brightwater%(gone%)") ~= nil, "B marks C gone")
-slash(C, "HANGOUTSAY", "still here?")
+print("a line Battle.net refuses doesn't hold up the rest")
+B.refuseSend = true
+B.notes = {}
+slash(B, "HANGOUTSAY", "into the void")
 advance(1)
-check(lastGot(B).text ~= "still here?", "C can't talk in the room anymore")
-
-print("A invites C back")
-slash(A, "HANGOUT", "invite Lyra Brightwater")
+check(noted(B, "didn't take that line"), "B is told the line didn't go")
+check(B.ns.Room.queued() == 0, "and it isn't left waiting forever")
+B.refuseSend = false
+slash(B, "HANGOUTSAY", "back again")
 advance(1)
-d = clickJoin(C)
+check(lastGotIn(A, GEN_NAME).text == "back again", "the next line goes out")
+
+print("the chat tab's copy of a line isn't shown twice")
+mark = #A.got
+slash(B, "HANGOUTSAY", "only once please")
 advance(3)
-check(not rosterKeys(B):find("gone"), "C is back in B's member list: " .. rosterKeys(B))
+check(countGot(A, "only once please", mark) == 1, "A has the channel in a chat tab too, and sees the line once")
+slash(B, "HANGOUTSAY", "lol")
+slash(B, "HANGOUTSAY", "lol")
+advance(3)
+check(countGot(A, "lol", mark) == 2 and countGot(C, "lol", mark) == 2, "but the same thing said twice shows twice")
+
+print("when the game only tells the chat tab")
+joinClub(GBB, "ash vale", "Ash", "WARRIOR")
+local D = newClient("Ash", "Vale", "WARRIOR")
+D.noClubEvents = true
+D.chatChannels = { ["101:1"] = 5 }
+spyChat(D)
+advance(12)
+local genD = D.ns.Room.byName(GEN_NAME).id
+D.ns.UI.selectRoom(genD)
+mark = #D.got
+slash(A, "HANGOUTSAY", "hi ash")
+advance(3)
+check(countGot(D, "hi ash", mark) == 1 and lastGot(D).name == "Moorwyn", "D still gets the line, from the chat tab")
+slash(D, "HANGOUTSAY", "hello from ash")
+advance(3)
+check(lastGot(D).text == "hello from ash" and lastGot(D).mine, "and its own lines, as its own")
+D.ns.Room.loadHistory(genD)
+local copies = 0
+for _, e in ipairs(D.ns.Room.history(genD)) do if e.x == "hi ash" then copies = copies + 1 end end
+check(copies == 1, "reading the history later doesn't add the line a second time")
+
+D.noClubEvents, D.clubDelay = false, 3     -- now the group message turns up late
+mark = #D.got
+slash(A, "HANGOUTSAY", "late twin")
+advance(5)
+check(countGot(D, "late twin", mark) == 1, "a group message arriving after its chat tab copy isn't shown again")
+local keyed = false
+for _, e in ipairs(D.ns.Room.history(genD)) do if e.x == "late twin" and e.k then keyed = true end end
+check(keyed, "it just gives the line shown already its proper id")
+D.clubDelay = nil
+
+print("a held line Battle.net refuses once the fight is over")
+B.lockdown = true
+B.notes = {}
+slash(B, "HANGOUTSAY", "held then refused")
+advance(2)
+B.refuseSend = true
+B.lockdown = false
+advance(2)
+check(noted(B, "didn't take that line") and B.ns.Room.queued() == 0, "it's dropped with a note, not kept forever")
+B.refuseSend = false
+slash(B, "HANGOUTSAY", "and on we go")
+advance(1)
+check(lastGotIn(A, GEN_NAME).text == "and on we go", "and the next line goes out")
+
+print("a channel in your chat isn't copied there a second time")
+A.ns.UI.hide()
+local before = #A.chat._lines
+slash(B, "HANGOUTSAY", "already in your chat tab")
+advance(2)
+check(#A.chat._lines == before, "gbb - General is in A's chat as /3, so the game shows it and Hangout doesn't")
+slash(C, "HANGOUT", "switch night")
+slash(C, "HANGOUTSAY", "owls only")
+advance(2)
+check(#A.chat._lines == before + 1 and A.chat._lines[1]:find("owls only", 1, true),
+	"Night Owls isn't in A's chat, so that line is still copied")
+A.ns.db.mode = "inline"
+before = #A.chat._lines
+slash(B, "HANGOUTSAY", "inline but native")
+advance(2)
+check(#A.chat._lines == before, "inline mode doesn't double it either")
+A.ns.db.mode = "window"
+A.ns.UI.show()
+C.ns.UI.selectRoom(C.ns.Room.byName(GEN_NAME).id)
+
+print("tabs: hide one, add it back with + or /ho add")
+local lolA = A.ns.Room.byName(LOL_NAME).id
+A.ns.Room.hide(lolA)
+check(A.ns.Room.count() == 2 and not A.ns.Room.byName(LOL_NAME), "a tab can be taken away")
+check(memberOf(GBB, A.key) ~= nil, "without leaving the group")
+A.menu = nil
+A.ns.UI.addMenu()
+check(A.menu and #A.menu.items == 2 and A.menu.items[2].text == LOL_NAME, "+ offers just the channel that isn't a tab")
+if A.menu and A.menu.items[2] then A.menu.items[2].fn() end
+check(A.ns.Room.count() == 3 and A.ns.Room.get().name == LOL_NAME, "picking it adds the tab and brings it to the front")
+slash(A, "HANGOUT", "hide")
+check(not A.ns.Room.byName(LOL_NAME), "/ho hide takes the tab in front away")
+slash(A, "HANGOUT", "add lol")
+check(A.ns.Room.byName(LOL_NAME) ~= nil, "/ho add lol finds it by its channel name")
+slash(A, "HANGOUT", "add nothing like it")
+check(said(A, "No group channel called"), "an unknown name says so")
+slash(A, "HANGOUT", "groups")
+check(said(A, LOL_NAME, 8) and said(A, "(a tab)", 8), "/ho groups lists every channel and which are tabs")
+A.menu = nil
+A.ns.UI.addMenu()
+check(A.menu == nil and said(A, "is a tab already"), "+ with nothing left to add says so")
+slash(A, "HANGOUT", "create Raid Crew")
+check(said(A, "Battle.net app"), "/ho create points at making a group in Battle.net")
+slash(A, "HANGOUT", "invite Lyra")
+check(said(A, "Battle.net app"), "and so does /ho invite")
+
+print("a channel renamed in Battle.net follows along")
+GBB.streams[2].name = "memes"
+groups.changed(GBB, "CLUB_STREAM_UPDATED")
+advance(1)
+check(A.ns.Room.byName("gbb - memes") ~= nil and A.ns.Room.byName(LOL_NAME) == nil, "the tab is renamed")
+GBB.streams[2].name = "lol"
+groups.changed(GBB, "CLUB_STREAM_UPDATED")
+advance(1)
+
+print("leaving a group")
+leaveClub(OWLS, C.key)
+deliver(C, "CLUB_REMOVED", 202)
+advance(1)
+slash(C, "HANGOUT", "switch night")
+mark = #A.got
+slash(C, "HANGOUTSAY", "hello?")
+advance(1)
+check(said(C, "isn't one of your group channels any more"), "talking there says you've left")
+check(countGot(A, "hello?", mark) == 0, "and nothing is sent")
+joinClub(OWLS, C.key, "Lyra Brightwater", "MAGE")
+deliver(C, "CLUB_ADDED", 202)
+advance(1)
 slash(C, "HANGOUTSAY", "back!")
 advance(1)
-check(lastGot(B).text == "back!" and lastGot(A).text == "back!", "C can talk again")
+check(lastGotIn(A, OWL_NAME) and lastGotIn(A, OWL_NAME).text == "back!", "rejoining puts the tab back to work")
 
-print("B leaves")
-slash(B, "HANGOUT", "leave")
-advance(3)
-check(B.ns.Room.get() == nil, "B is out")
-check(rosterKeys(A):find("ironfist dawncrusher%(gone%)") and rosterKeys(C):find("ironfist dawncrusher%(gone%)"), "A and C mark B gone")
-local sentToB = 0
-local mark = #server.log
-slash(A, "HANGOUTSAY", "bye B")
-advance(1)
-for i = mark + 1, #server.log do if server.log[i].to:lower() == "ironfist dawncrusher" then sentToB = sentToB + 1 end end
-check(sentToB == 0, "A stops sending to B")
+print("the earlier marker sits above the lines it describes")
+joinClub(OWLS, "elric thorne", "Elric Thorne", "WARRIOR")
+local E = newClient("Elric", "Thorne", "WARRIOR")
+spyChat(E)
+advance(12)
+local owlE = E.ns.Room.byName(OWL_NAME).id
+check(#E.ns.Room.history(owlE) == #OWLS.messages[1], "a newcomer gets the channel's recent lines")
+E.ns.UI.window()
+E.pane._lines = {}
+E.ns.UI.selectRoom(owlE)
+local paneLines = E.pane._lines
+check(#paneLines > 1, "history was drawn")
+check((paneLines[#paneLines] or ""):find("earlier", 1, true) ~= nil, "the marker is the oldest line, not buried in the middle")
 
-print("logged messages accepted but never delivered (fallback check)")
-local D = newClient("Ash", "Vale", "WARRIOR")
-D.loggedBroken = true
-spyChat(D)
-advance(10)
-check(not D.ns.Comm.usingLogged(), "D falls back to normal addon messages")
-
-print("channel cleanup")
-A.channels = { "General", "Trade", "name1", "name2", "Name510", "LookingForGroup" }
-slash(A, "HANGOUT", "cleanup name")
-check(#A.channels == 6, "preview doesn't leave anything")
-slash(A, "HANGOUT", "cleanup name confirm")
-advance(5)
-check(#A.channels == 3 and A.channels[1] == "General", "left name1, name2, Name510 only")
-
-print("a second room, side by side with the first")
-slash(A, "HANGOUT", "create Raid Crew")
-advance(1)
-check(A.ns.Room.count() == 2, "A is in two rooms")
-check(A.ns.Room.get().name == "Raid Crew", "the newest room is the one in front")
-slash(A, "HANGOUT", "invite Lyra Brightwater")
-advance(1)
-d = clickJoin(C)
-advance(3)
-check(C.ns.Room.count() == 2, "C is in both rooms: joining one doesn't drop the other")
-slash(A, "HANGOUTSAY", "raid at 8")
-advance(1)
-check(lastGotIn(C, "Raid Crew") and lastGotIn(C, "Raid Crew").text == "raid at 8", "the line landed in Raid Crew")
-check(lastGotIn(C, "Night Owls").text ~= "raid at 8", "and not in Night Owls")
-check(#C.ns.Room.history(C.ns.Room.byName("Raid Crew").id) == 1, "each room keeps its own history")
+print("/hh talks in whichever tab is in front")
+C.ns.UI.selectRoom(C.ns.Room.byName(LOL_NAME).id)
+A.ns.UI.selectRoom(genA)
 slash(A, "HANGOUT", "switch Night")
-check(A.ns.Room.get().name == "Night Owls", "/ho switch brings a room to the front")
+check(A.ns.Room.get().name == OWL_NAME, "/ho switch brings a tab to the front")
+check(A.focused == "202:1", "and the game keeps that channel fresh")
 slash(A, "HANGOUTSAY", "anyone up for dungeons")
 advance(1)
-check(lastGotIn(C, "Night Owls").text == "anyone up for dungeons", "/hh talks in whichever room is in front")
+check(lastGotIn(C, OWL_NAME).text == "anyone up for dungeons", "the line lands in Night Owls")
+check(lastGotIn(C, LOL_NAME) == nil or lastGotIn(C, LOL_NAME).text ~= "anyone up for dungeons", "and not in gbb - lol")
 
 print("unread badges")
-local nightId = C.ns.Room.byName("Night Owls").id
-local raidId = C.ns.Room.byName("Raid Crew").id
+local nightId = C.ns.Room.byName(OWL_NAME).id
+local raidId = C.ns.Room.byName(LOL_NAME).id
 check(C.ns.UI.unreadCount(nightId) > 0, "unread piles up for the room you're not looking at")
 check(C.ns.UI.unreadCount(raidId) == 0, "nothing unread in the room that's in front")
 C.ns.UI.selectRoom(nightId)
@@ -1051,13 +1389,7 @@ do
 	C.ns.UI.settings()
 end
 
-print("the Invite button fills in your target")
-A.target = { "Lyra", "Brightwater" }
-A.ns.UI.promptInvite(A.ns.Room.activeId())
-check(A.popup and A.popup.which == "HANGOUT_INVITE", "the invite popup opened")
-check(A.popup.editBox:GetText() == "Lyra Brightwater", "prefilled with the target's name")
-
-print("saved variables from 1.1.0")
+print("1.x rooms are left alone")
 local old = {
 	room = {
 		id = "oldroom123", name = "Old Gang",
@@ -1065,53 +1397,49 @@ local old = {
 	},
 	history = { { t = 1, n = "Keeper Oldsave", c = "MAGE", x = "from the old days" } },
 }
-local E = newClient("Keeper", "Oldsave", "MAGE", false, old)
-advance(10)
-check(E.ns.Room.count() == 1, "the one old room became one tab")
-check(E.ns.Room.get().name == "Old Gang", "with its name kept")
-check(#E.ns.Room.history(E.ns.Room.get().id) == 1, "and its history kept")
-check(E.env.HangoutCharDB.room == nil and E.env.HangoutCharDB.history == nil, "the old single-room keys are gone")
+local K = newClient("Keeper", "Oldsave", "MAGE", false, old)
+advance(12)
+check(K.ns.Room.count() == 0 and K.ns.Room.byName("Old Gang") == nil, "an old whisper room isn't a tab")
+check(K.env.HangoutCharDB.rooms.oldroom123 and #K.env.HangoutCharDB.histories.oldroom123 == 1,
+	"but it is still saved, so going back to 1.2.4 finds it")
 
 print("the welcome and /ho help")
 local F = newClient("Fresh", "Start", "WARRIOR")
-advance(10)
+advance(12)
 local greeted = false
 for _, l in ipairs(F.chat._lines) do if l:find("/ho help", 1, true) then greeted = true end end
 check(greeted, "a new player is pointed at /ho help")
-check(F.ns.db.welcomed, "the greeting is only said once")
+check(F.ns.db.welcomedGroups, "the greeting is only said once")
 local helpMark = #F.chat._lines
 slash(F, "HANGOUT", "help")
 check(#F.chat._lines > helpMark + 8, "/ho help lists the commands")
 slash(F, "HANGOUT", "rooms")
-check(F.chat._lines[1]:find("No rooms yet", 1, true) ~= nil, "/ho rooms with none points at create")
+check(said(F, "No group channels as tabs yet", 1), "/ho rooms with none points at /ho groups")
+slash(F, "HANGOUT", "groups")
+check(said(F, "not in any Battle.net groups", 1), "/ho groups with none says where to make one")
+F.ns.UI.window()
+slash(F, "HANGOUTSAY", "hello?")
+check(said(F, "No group channel to talk in yet", 1), "talking with no tabs says what to do")
+F.menu = nil
+F.ns.UI.addMenu()
+check(F.menu == nil, "+ has nothing to offer")
+helpMark = #F.chat._lines
 slash(F, "HANGOUT", "nonsense")
 check(#F.chat._lines > helpMark + 8, "an unknown command shows the help too")
 
-print("two invites arriving at once")
-slash(B, "HANGOUT", "create Team One")
-slash(B, "HANGOUT", "create Team Two")
-advance(1)
-B.ns.Room.invite("Ash Vale", B.ns.Room.byName("Team One").id)
-B.ns.Room.invite("Ash Vale", B.ns.Room.byName("Team Two").id)
-advance(2)
-check(D.env.HangoutInviteFrame:IsShown(), "the first prompt is up")
-clickJoin(D)
-advance(2)
-check(D.env.HangoutInviteFrame:IsShown(), "the second invite waits its turn instead of being dropped")
-clickJoin(D)
-advance(3)
-check(D.ns.Room.count() == 2, "D ends up in both rooms")
-
-print("saying no")
-B.ns.Room.invite("Lyra Brightwater", B.ns.Room.byName("Team One").id)
-advance(2)
-clickDecline(C)
-advance(2)
-check(C.ns.Room.byName("Team One") == nil, "declining leaves you out of the room")
-
 print("room limit")
-for i = 1, 10 do slash(A, "HANGOUT", "create Spare " .. i) end
-check(A.ns.Room.count() == A.ns.Room.MAX_ROOMS, ("no more than %d rooms"):format(A.ns.Room.MAX_ROOMS))
+local streams = {}
+for i = 1, 10 do streams[i] = { i, "channel " .. i } end
+local BIG = newClub(404, "Big Group", "big", 0, streams)
+joinClub(BIG, "gale wren", "Gale", "MAGE")
+local G = newClient("Gale", "Wren", "MAGE")
+spyChat(G)
+advance(12)
+check(G.ns.Room.count() == G.ns.Room.MAX_ROOMS, ("no more than %d tabs"):format(G.ns.Room.MAX_ROOMS))
+check(G.ns.Room.byName("big - channel 2") and not G.ns.Room.byName("big - channel 9"),
+	"channels keep the group's own order (2 comes before 10)")
+slash(G, "HANGOUT", "add channel 10")
+check(G.ns.Room.count() == G.ns.Room.MAX_ROOMS and said(G, "Remove one first", 1), "and adding a ninth says so")
 
 print(("\n%d passed, %d failed"):format(passed, failed))
 os.exit(failed == 0 and 0 or 1)

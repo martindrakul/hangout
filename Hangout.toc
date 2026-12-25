@@ -1,6 +1,6 @@
 ## Interface: 16001
 ## Title: Hangout
-## Notes: Chat rooms for you and your friends that don't rely on custom chat channels. Several rooms as tabs, in a window you can minimize or inline in your normal chat.
+## Notes: Your Battle.net group channels in a chat window with Twitch Emotes, item links and tabs. Lines go through Battle.net, so the whole group sees them in game and in the app.
 ## Author: Martin
 ## Version: @project-version@
 ## IconTexture: Interface\AddOns\Hangout\Media\Icon
@@ -10,7 +10,6 @@
 ## X-License: MIT
 
 Core.lua
-Comm.lua
 Room.lua
 UI.lua
 Channels.lua

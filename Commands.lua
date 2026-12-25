@@ -13,17 +13,16 @@ end
 
 local function help()
 	ns.print("commands (anything you type that isn't a command talks in the room):")
-	heading("the room")
-	line("|cffffffff/ho|r  show or hide the room")
+	heading("the room (your Battle.net group channels)")
+	line("|cffffffff/ho|r  show or hide the window")
 	line("|cffffffff/hh <message>|r  talk in the room from the normal chat box")
-	line("|cffffffff/ho create <name>|r  start a room")
-	line("|cffffffff/ho invite|r  invite your target, or |cffffffff/ho invite First Last|r")
-	line("|cffffffff/ho who|r  who's in the room and who's online")
-	line("|cffffffff/ho remove <First Last>|r  take someone out")
-	line("|cffffffff/ho leave [room]|r  leave a room")
-	heading("several rooms")
-	line(("|cffffffff/ho rooms|r  list your rooms (up to %d)"):format(ns.Room.MAX_ROOMS))
-	line("|cffffffff/ho switch <room>|r  bring a room to the front (Tab in the box cycles)")
+	line("|cffffffff/ho who|r  who's in the group and who's online")
+	line("|cffffffff/ho groups|r  every group channel you're in")
+	line("|cffffffff/ho add <name>|r  show a group channel as a tab (or press + in the window)")
+	line("|cffffffff/ho hide [tab]|r  stop showing a tab (you stay in the group)")
+	heading("several tabs")
+	line(("|cffffffff/ho rooms|r  list your tabs (up to %d)"):format(ns.Room.MAX_ROOMS))
+	line("|cffffffff/ho switch <room>|r  bring a tab to the front (Tab in the box cycles)")
 	heading("where it shows up")
 	line("|cffffffff/ho mode window|r  the Hangout window (default)")
 	line("|cffffffff/ho mode inline|r  your normal chat, like a channel line")
@@ -42,7 +41,7 @@ local function help()
 	line("|cffffffff/ho alerts|r  unread badges and taskbar flashing")
 	line("|cffffffff/ho echo auto|always|never|r  copy room lines to your main chat")
 	heading("broken channels")
-	line("|cffffffff/ho channels|r  list the chat channels you're in")
+	line("|cffffffff/ho chatchannels|r  list the chat channels you're in")
 	line("|cffffffff/ho cleanup <name>|r  leave all channels starting with <name>")
 	line("|cffffffff/ho fixchat|r  what to do when channels are greyed out")
 	line("|cffffffff/ho status|r  connection details")
@@ -52,7 +51,7 @@ Commands.help = help
 function Commands.who(roomId)
 	local r = ns.Room.get(roomId)
 	if not r then
-		ns.print("You're not in a room.")
+		ns.print("No group channel yet. Press + in the window, or |cffffffff/ho add|r.")
 		return
 	end
 	local parts = {}
@@ -62,6 +61,8 @@ function Commands.who(roomId)
 			label = label .. " (you)"
 		elseif not m.online then
 			label = label .. " |cff9d9d9d(offline)|r"
+		elseif m.mobile then
+			label = label .. " |cff9d9d9d(mobile)|r"
 		end
 		parts[#parts + 1] = label
 	end
@@ -71,11 +72,11 @@ end
 local function rooms()
 	local list = ns.Room.ordered()
 	if #list == 0 then
-		ns.print("No rooms yet. |cffffffff/ho create <name>|r, or ask a friend to invite you.")
+		ns.print("No group channels as tabs yet. |cffffffff/ho groups|r lists them, |cffffffff/ho add <name>|r adds one.")
 		return
 	end
 	local activeId = ns.Room.activeId()
-	ns.print(("your rooms (%d of %d):"):format(#list, ns.Room.MAX_ROOMS))
+	ns.print(("your tabs (%d of %d):"):format(#list, ns.Room.MAX_ROOMS))
 	for _, r in ipairs(list) do
 		local unread = ns.UI.unreadCount(r.id)
 		line(("%s|c%s%s|r  |cff9d9d9d%d online%s|r"):format(
@@ -84,6 +85,40 @@ local function rooms()
 			ns.Room.onlineCount(r.id),
 			unread > 0 and (", " .. unread .. " unread") or ""))
 	end
+end
+
+local function groups()
+	local list = ns.Room.available()
+	if #list == 0 then
+		ns.print("You're not in any Battle.net groups or communities (or they haven't loaded yet). Make or join one in the Battle.net app, or with the Communities window (J).")
+		return
+	end
+	ns.print("your group channels:")
+	for _, a in ipairs(list) do
+		line(("%s|c%s%s|r%s"):format(a.shown and "* " or "  ", ns.HEX, a.name,
+			a.shown and "  |cff9d9d9d(a tab)|r" or ""))
+	end
+	line("|cffffffff/ho add <name>|r shows one as a tab, |cffffffff/ho hide <name>|r takes a tab away.")
+end
+
+local function add(rest)
+	local want = strlower(strtrim(rest))
+	if want == "" then
+		groups()
+		return
+	end
+	local exact, partial
+	for _, a in ipairs(ns.Room.available()) do
+		local n = strlower(a.name)
+		if n == want or strlower(a.clubName) == want then exact = exact or a end
+		if not partial and (n:find(want, 1, true) or strlower(a.streamName) == want) then partial = a end
+	end
+	local pick = exact or partial
+	if not pick then
+		ns.print(("No group channel called \"%s\". |cffffffff/ho groups|r lists them."):format(rest))
+		return
+	end
+	ns.Room.add(pick.id)
 end
 
 local function switch(rest)
@@ -160,28 +195,19 @@ local function status()
 		ns.db.minimized and "minimized" or (ns.db.shown and "open" or "closed"),
 		ns.UI.fontSize(), math.floor(((ns.db.opacity or 0.85) * 100) + 0.5)))
 	line(("old lines fade: %s"):format(ns.db.fade and ("after " .. ns.UI.fadeLabel() .. " of quiet") or "off"))
-	line(("friends online: %d, messages waiting to send: %d"):format(ns.Room.onlineCount(), ns.Comm.queued()))
-	-- The flag and an actual refusal are different things: the client can say chat is
-	-- restricted while our whispers still get through.
-	line(("chat restricted flag: %s, actually being refused: %s"):format(
-		ns.lockdown() and "on" or "off", ns.Comm.lockedOut and "yes" or "no"))
-	line(("reportable (logged) messages: %s"):format(ns.Comm.usingLogged() and "yes" or "no"))
+	line(("friends online: %d, lines waiting to send: %d"):format(ns.Room.onlineCount(), ns.Room.queued()))
+	line(("chat locked for addons (boss fight, battleground): %s"):format(ns.lockdown() and "yes" or "no"))
+	line(("group channels you're in: %d"):format(#ns.Room.available()))
+	if r then line(("tab in front: club %s, channel %s"):format(tostring(r.clubId), tostring(r.streamId))) end
 end
 
 -- Said once, the first time Hangout loads on an account.
 local function welcome()
-	if ns.db.welcomed then return end
-	ns.db.welcomed = true
-	if ns.Room.count() > 0 then
-		ns.print("updated. New: several rooms as tabs, alerts, and a minimize button.")
-		line("The window folds into a small box that lights up when someone talks.")
-		line("|cffffffff/ho help|r lists everything.")
-		return
-	end
-	ns.print("hello! A private chat room for you and your friends, no chat channels involved.")
-	line("|cffffffff/ho create <name>|r starts a room, then |cffffffff/ho invite First Last|r adds a friend.")
-	line("|cffffffff/ho|r opens it, |cffffffff/hh <message>|r talks from the normal chat box.")
-	line("|cffffffff/ho help|r lists every command.")
+	if ns.db.welcomedGroups then return end
+	ns.db.welcomed, ns.db.welcomedGroups = true, true
+	ns.print("beta: Hangout now shows your Battle.net group channels. Lines go through Battle.net, so the whole group sees them, in game and in the app.")
+	line("Press + in the window (or |cffffffff/ho groups|r) to pick channels, right-click a tab to remove it.")
+	line("|cffffffff/ho|r opens it, |cffffffff/hh <message>|r talks from the normal chat box. |cffffffff/ho help|r lists everything.")
 end
 
 SLASH_HANGOUT1 = "/hangout"
@@ -196,24 +222,24 @@ SlashCmdList.HANGOUT = function(msg)
 		ns.UI.toggle()
 	elseif cmd == "help" or cmd == "commands" or cmd == "?" then
 		help()
-	elseif cmd == "create" or cmd == "new" then
-		ns.Room.create(rest)
-	elseif cmd == "invite" or cmd == "inv" or cmd == "add" then
-		ns.Room.invite(rest)
+	elseif cmd == "create" or cmd == "new" or cmd == "invite" or cmd == "inv" or cmd == "remove" or cmd == "kick" then
+		ns.print("This Hangout uses your Battle.net groups: make a group, invite friends or remove them in the Battle.net app (or the Communities window, J). Then |cffffffff/ho add <name>|r.")
+	elseif cmd == "groups" or cmd == "channels" then
+		groups()
+	elseif cmd == "add" then
+		add(rest)
 	elseif cmd == "who" or cmd == "list" then
 		Commands.who()
 	elseif cmd == "rooms" or cmd == "tabs" then
 		rooms()
 	elseif cmd == "switch" or cmd == "room" or cmd == "go" then
 		switch(rest)
-	elseif cmd == "remove" or cmd == "kick" then
-		ns.Room.remove(rest)
-	elseif cmd == "leave" then
+	elseif cmd == "leave" or cmd == "hide" then
 		local r = rest ~= "" and ns.Room.byName(rest) or ns.Room.get()
-		if rest ~= "" and not r then
-			ns.print(("No room called \"%s\"."):format(rest))
+		if not r then
+			ns.print(rest ~= "" and ("No tab called \"%s\"."):format(rest) or "No tab to hide.")
 		else
-			ns.Room.leave(r and r.id)
+			ns.Room.hide(r.id)
 		end
 	elseif cmd == "window" or cmd == "open" then
 		ns.UI.window()
@@ -265,7 +291,7 @@ SlashCmdList.HANGOUT = function(msg)
 		ns.print(("Keep typing after sending: %s"):format(ns.db.keepTyping and "on" or "off"))
 	elseif cmd == "alerts" or cmd == "alert" then
 		alerts(rest)
-	elseif cmd == "channels" then
+	elseif cmd == "chatchannels" then
 		ns.Channels.list()
 	elseif cmd == "cleanup" then
 		local prefix, confirm = rest:match("^(%S+)%s*(%S*)$")

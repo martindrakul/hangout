@@ -1,14 +1,14 @@
--- The Hangout window: a tab per room, the message pane with clickable links and the
--- input box, plus the little box it minimizes into, the invite prompt and the
--- unread/alert bookkeeping.
+-- The Hangout window: a tab per group channel, the message pane with clickable links
+-- and the input box, plus the little box it minimizes into and the unread/alert
+-- bookkeeping.
 
 local _, ns = ...
 
 local UI = {}
 ns.UI = UI
 
-local frame, messages, input, title, subtitle, inviteFrame, mini
-local tabStrip, inviteButton, settings, settingsRefresh
+local frame, messages, input, title, subtitle, mini
+local tabStrip, settings, settingsRefresh
 local create, renderRoom   -- defined further down, used by the settings panel above
 local tabs = {}
 local unread = {}           -- roomId -> lines you haven't looked at
@@ -97,8 +97,10 @@ local function nameLink(name, class)
 	return display
 end
 
-local function formatLine(name, class, text, t, body)
-	return ("|cff9d9d9d%s|r %s: %s"):format(date("%H:%M", t), nameLink(name, class), body or runChatFilters(text, name))
+-- plain: a Battle.net name, not a character you could whisper, so no player link.
+local function formatLine(name, class, text, t, body, plain)
+	local who = plain and ("[|c%s%s|r]"):format(ns.classHex(class), name) or nameLink(name, class)
+	return ("|cff9d9d9d%s|r %s: %s"):format(date("%H:%M", t), who, body or runChatFilters(text, name))
 end
 UI.formatLine = formatLine
 
@@ -161,70 +163,24 @@ local function contextMenu(owner, entries)
 	return false
 end
 
--- Popups ---------------------------------------------------------------------------
 
-local function popupEditText(dialog)
-	local box = dialog and (dialog.editBox or (dialog.GetName and _G[(dialog:GetName() or "") .. "EditBox"]))
-	return box and box:GetText() or ""
-end
-
-local function registerPopups()
-	if type(StaticPopupDialogs) ~= "table" then return end
-	StaticPopupDialogs["HANGOUT_CREATE_ROOM"] = {
-		text = "Name the new Hangout room:",
-		button1 = "Create", button2 = CANCEL or "Cancel",
-		hasEditBox = true, maxLetters = 24,
-		timeout = 0, whileDead = true, hideOnEscape = true,
-		OnAccept = function(dialog) ns.Room.create(popupEditText(dialog)) end,
-		EditBoxOnEnterPressed = function(box)
-			local dialog = box:GetParent()
-			ns.Room.create(box:GetText())
-			if dialog and dialog.Hide then dialog:Hide() end
-		end,
-		EditBoxOnEscapePressed = function(box) local d = box:GetParent() if d and d.Hide then d:Hide() end end,
-	}
-	StaticPopupDialogs["HANGOUT_INVITE"] = {
-		text = "Invite who to %s?\n|cff9d9d9dFirst and last name. They need Hangout too.|r",
-		button1 = "Invite", button2 = CANCEL or "Cancel",
-		hasEditBox = true, maxLetters = 48,
-		timeout = 0, whileDead = true, hideOnEscape = true,
-		OnAccept = function(dialog, roomId) ns.Room.invite(popupEditText(dialog), roomId) end,
-		EditBoxOnEnterPressed = function(box, roomId)
-			local dialog = box:GetParent()
-			ns.Room.invite(box:GetText(), roomId)
-			if dialog and dialog.Hide then dialog:Hide() end
-		end,
-		EditBoxOnEscapePressed = function(box) local d = box:GetParent() if d and d.Hide then d:Hide() end end,
-	}
-end
-
-function UI.promptCreateRoom()
-	if type(StaticPopup_Show) == "function" and type(StaticPopupDialogs) == "table" then
-		StaticPopup_Show("HANGOUT_CREATE_ROOM")
-	else
-		ns.print("Start a room with |cffffffff/ho create <name>|r")
-	end
-end
-
--- Ask who to invite, prefilled with your target if you have one.
-function UI.promptInvite(roomId)
-	local r = ns.Room.get(roomId)
-	if not r then
-		ns.print("Create a room first: |cffffffff/ho create <name>|r")
-		return
-	end
-	if type(StaticPopup_Show) ~= "function" or type(StaticPopupDialogs) ~= "table" then
-		ns.print("Invite with |cffffffff/ho invite First Last|r")
-		return
-	end
-	local dialog = StaticPopup_Show("HANGOUT_INVITE", r.name, nil, r.id)
-	local target = UnitIsPlayer("target") and ns.unitFullName("target")
-	if dialog and target then
-		local box = dialog.editBox or _G[(dialog:GetName() or "") .. "EditBox"]
-		if box then
-			box:SetText(target)
-			box:HighlightText()
+-- The + tab: your group channels that aren't tabs yet.
+function UI.addMenu(owner)
+	local entries = { { text = "Add a group channel", title = true } }
+	local any = false
+	for _, a in ipairs(ns.Room.available()) do
+		if not a.shown then
+			any = true
+			local id = a.id
+			entries[#entries + 1] = { text = a.name, fn = function() ns.Room.add(id) end }
 		end
+	end
+	if not any then
+		ns.print("Every group channel you're in is a tab already. Make or join groups in the Battle.net app, or with the Communities window (J).")
+		return
+	end
+	if not contextMenu(owner or tabs[1] or frame, entries) then
+		ns.print("|cffffffff/ho groups|r lists your group channels, |cffffffff/ho add <name>|r adds one.")
 	end
 end
 
@@ -235,12 +191,11 @@ local function tabMenu(roomId, owner)
 	if not r then return end
 	local shown = contextMenu(owner or tabs[1], {
 		{ text = r.name, title = true },
-		{ text = "Invite someone", fn = function() UI.promptInvite(roomId) end },
 		{ text = "Who's here", fn = function() ns.Commands.who(roomId) end },
-		{ text = "Leave this room", fn = function() ns.Room.leave(roomId) end },
+		{ text = "Remove this tab", fn = function() ns.Room.hide(roomId) end },
 	})
 	if not shown then
-		ns.print(("%s: |cffffffff/ho invite <name>|r, |cffffffff/ho who|r, |cffffffff/ho leave|r"):format(r.name))
+		ns.print(("%s: |cffffffff/ho who|r, |cffffffff/ho hide|r"):format(r.name))
 	end
 end
 
@@ -266,7 +221,7 @@ local function makeTab(index)
 		if button == "RightButton" then
 			tabMenu(self.roomId, self)
 		elseif self.plus then
-			UI.promptCreateRoom()
+			UI.addMenu(self)
 		else
 			UI.selectRoom(self.roomId)
 		end
@@ -278,8 +233,9 @@ local function makeTab(index)
 		if r then
 			GameTooltip:SetText(r.name)
 			local n = ns.Room.onlineCount(self.roomId)
-			GameTooltip:AddLine(("%d of %d here"):format(n + 1, #ns.Room.members(self.roomId)), 1, 1, 1)
-			GameTooltip:AddLine("Right-click for invite, who, leave.", 0.6, 0.6, 0.6, true)
+			GameTooltip:AddLine(("%d of %d online"):format(n + 1, #ns.Room.members(self.roomId)), 1, 1, 1)
+			GameTooltip:AddLine("A Battle.net group channel: everyone in the group sees it, in game and in the app.", 0.6, 0.6, 0.6, true)
+			GameTooltip:AddLine("Right-click for who's here or to remove the tab.", 0.6, 0.6, 0.6, true)
 			GameTooltip:Show()
 		end
 	end)
@@ -328,7 +284,7 @@ local function layoutTabs()
 		x = x + tab:GetWidth() + 3
 	end
 
-	-- the "+" tab for starting another room
+	-- the "+" tab for adding another group channel
 	if #list < ns.Room.MAX_ROOMS then
 		index = index + 1
 		local plus = tabs[index] or makeTab(index)
@@ -351,11 +307,11 @@ local function memberTooltip(owner)
 	local r = ns.Room.get()
 	if not r then
 		GameTooltip:SetText("Hangout")
-		GameTooltip:AddLine("Not in a room. /ho create <name>", 1, 1, 1, true)
+		GameTooltip:AddLine("No group channel yet. Press + to add one.", 1, 1, 1, true)
 	else
 		GameTooltip:SetText(r.name)
 		for _, m in ipairs(ns.Room.members(r.id)) do
-			local state = m.me and "you" or (m.online and "online" or "offline")
+			local state = m.me and "you" or (m.online and (m.mobile and "mobile" or "online") or "offline")
 			local shade = m.online and 1 or 0.5
 			GameTooltip:AddDoubleLine(("|c%s%s|r"):format(ns.classHex(m.class), m.name), state, 1, 1, 1, shade, shade, shade)
 		end
@@ -1181,19 +1137,6 @@ function create()
 	end)
 	minimize:SetScript("OnLeave", function() GameTooltip:Hide() end)
 
-	inviteButton = CreateFrame("Button", nil, frame, "UIPanelButtonTemplate")
-	inviteButton:SetSize(56, 18)
-	inviteButton:SetPoint("TOPRIGHT", frame, "TOPRIGHT", -48, -5)
-	inviteButton:SetText("Invite")
-	inviteButton:SetScript("OnClick", function() UI.promptInvite(ns.Room.activeId()) end)
-	inviteButton:SetScript("OnEnter", function(self)
-		GameTooltip:SetOwner(self, "ANCHOR_BOTTOM")
-		GameTooltip:SetText("Invite a friend")
-		GameTooltip:AddLine("Target someone first and their name is filled in.", 1, 1, 1, true)
-		GameTooltip:Show()
-	end)
-	inviteButton:SetScript("OnLeave", function() GameTooltip:Hide() end)
-
 	frame:SetScript("OnSizeChanged", layoutTabs)
 
 	local grip = CreateFrame("Button", nil, frame)
@@ -1334,7 +1277,7 @@ function renderRoom(id)
 	shownRoom = id
 	if messages.Clear then messages:Clear() end
 	if not id then
-		messages:AddMessage("|cff9d9d9dNo rooms yet. Press + above, or type /ho create <name>.|r")
+		messages:AddMessage("|cff9d9d9dNo group channels yet. Press + above to add one of your Battle.net groups.|r")
 		return
 	end
 	local h = ns.Room.history(id)
@@ -1343,9 +1286,11 @@ function renderRoom(id)
 		messages:AddMessage(("|cff9d9d9dNothing said in %s yet. Say hello.|r"):format(r and r.name or "here"))
 		return
 	end
+	local r = ns.Room.get(id)
+	local plain = r and r.bnet
 	for i = #h, 1, -1 do
 		local e = h[i]
-		messages:BackFillMessage(formatLine(e.n, e.c, e.x, e.t), ns.R * 0.8, ns.G * 0.8, ns.B * 0.8)
+		messages:BackFillMessage(formatLine(e.n, e.c, e.x, e.t, nil, plain), ns.R * 0.8, ns.G * 0.8, ns.B * 0.8)
 	end
 	-- Last, so it ends up above the lines it describes: back-filling builds upwards.
 	messages:BackFillMessage("|cff6f6f6f---- earlier ----|r")
@@ -1382,19 +1327,17 @@ function UI.refresh()
 	local r = ns.Room.get()
 	if not r then
 		title:SetText("Hangout")
-		subtitle:SetText("|cff9d9d9d- no rooms yet (/ho create <name>)|r")
+		subtitle:SetText("|cff9d9d9d- no group channels yet (press +)|r")
 	else
 		local n = ns.Room.onlineCount(r.id)
 		local who = n == 0 and "nobody else online" or (n == 1 and "1 friend online" or (n .. " friends online"))
 		title:SetText(("|c%s%s|r"):format(ns.HEX, r.name))
-		if ns.Comm and ns.Comm.lockedOut then
-			subtitle:SetText(("|cff9d9d9d%s|r  |cffff7777- chat blocked, lines are waiting|r"):format(who))
+		if ns.lockdown() then
+			local waiting = ns.Room.queued() > 0 and ", lines are waiting" or ""
+			subtitle:SetText(("|cff9d9d9d%s|r  |cffff7777- fight: chat goes on in your chat tab%s|r"):format(who, waiting))
 		else
 			subtitle:SetText(("|cff9d9d9d%s|r"):format(who))
 		end
-	end
-	if inviteButton then
-		if r then inviteButton:Enable() else inviteButton:Disable() end
 	end
 	layoutTabs()
 	updateMini()
@@ -1419,10 +1362,13 @@ end
 function UI.chat(roomId, name, class, text, t, mine)
 	create()
 	local inline = ns.db.mode == "inline"
+	-- A group channel that's in your chat already shows its lines there: no second copy.
+	local gameShowsIt = ns.Room.inChat(roomId)
 	local body = runChatFilters(text, name)
-	local line = formatLine(name, class, text, t, body)
+	local r = ns.Room.get(roomId)
+	local line = formatLine(name, class, text, t, body, r and r.bnet)
 
-	if inline then
+	if inline and not gameShowsIt then
 		DEFAULT_CHAT_FRAME:AddMessage(channelLine(roomId, name, class, text, body), ns.R, ns.G, ns.B)
 	end
 	if roomId == shownRoom then
@@ -1455,12 +1401,18 @@ function UI.chat(roomId, name, class, text, t, mine)
 
 	-- In window mode lines can also be copied into your main chat while you can't see
 	-- the room; inline mode is already there.
-	if not inline then
+	if not inline and not gameShowsIt then
 		local echo = ns.db.echo
 		if echo == "always" or (echo == "auto" and not (frame and frame:IsShown())) then
 			DEFAULT_CHAT_FRAME:AddMessage(channelLine(roomId, name, class, text, body), ns.R, ns.G, ns.B)
 		end
 	end
+end
+
+-- A room's history changed under us (read from the group after a fight, or on load).
+function UI.historyChanged(roomId)
+	if not ns.db or not frame then return end
+	if roomId == shownRoom then renderRoom(roomId) end
 end
 
 function UI.note(roomId, text)
@@ -1565,87 +1517,6 @@ function UI.resetPosition()
 	end
 end
 
--- Invite prompt -------------------------------------------------------------------
-
-local inviteQueue = {}
-
-local function showNextInvite()
-	if not inviteFrame or inviteFrame:IsShown() then return end
-	local nextOne = table.remove(inviteQueue, 1)
-	if nextOne then UI.showInvite(nextOne.from, nextOne.id, nextOne.name) end
-end
-
-local function createInvite()
-	inviteFrame = CreateFrame("Frame", "HangoutInviteFrame", UIParent, "BackdropTemplate")
-	inviteFrame:SetBackdrop(BACKDROP)
-	inviteFrame:SetBackdropColor(0.04, 0.04, 0.06, 0.95)
-	inviteFrame:SetBackdropBorderColor(0.6, 0.48, 0.36, 1)
-	inviteFrame:SetSize(340, 104)
-	inviteFrame:SetPoint("TOP", UIParent, "TOP", 0, -160)
-	inviteFrame:SetFrameStrata("DIALOG")
-	inviteFrame:EnableMouse(true)
-	inviteFrame:Hide()
-
-	local text = inviteFrame:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
-	text:SetPoint("TOP", 0, -14)
-	text:SetWidth(310)
-	text:SetJustifyH("CENTER")
-	inviteFrame.text = text
-
-	local yes = CreateFrame("Button", nil, inviteFrame, "UIPanelButtonTemplate")
-	yes:SetSize(120, 22)
-	yes:SetPoint("BOTTOMRIGHT", inviteFrame, "BOTTOM", -6, 12)
-	yes:SetText("Join")
-	yes:SetScript("OnClick", function()
-		local d = inviteFrame.data
-		inviteFrame:Hide()
-		if d then ns.Room.acceptInvite(d.from, d.id, d.name) end
-		showNextInvite()
-	end)
-	inviteFrame.yes = yes
-
-	local no = CreateFrame("Button", nil, inviteFrame, "UIPanelButtonTemplate")
-	no:SetSize(120, 22)
-	no:SetPoint("BOTTOMLEFT", inviteFrame, "BOTTOM", 6, 12)
-	no:SetText("No thanks")
-	no:SetScript("OnClick", function()
-		local d = inviteFrame.data
-		inviteFrame:Hide()
-		if d then ns.Room.declineInvite(d.from, d.id) end
-		showNextInvite()
-	end)
-	inviteFrame.no = no
-end
-
-function UI.showInvite(from, id, name)
-	if not inviteFrame then createInvite() end
-	if name == "" then name = "Hangout" end
-	-- One prompt at a time, but the others wait their turn instead of being lost:
-	-- with several rooms, two friends inviting you at once is normal.
-	if inviteFrame:IsShown() then
-		if inviteFrame.data and inviteFrame.data.id == id then return end
-		for _, q in ipairs(inviteQueue) do
-			if q.id == id then return end
-		end
-		inviteQueue[#inviteQueue + 1] = { from = from, id = id, name = name }
-		return
-	end
-	local full = ns.Room.count() >= ns.Room.MAX_ROOMS
-	local extra = full and ("\n|cffff5555(You're in %d rooms already \226\128\148 leave one first.)|r"):format(ns.Room.MAX_ROOMS) or ""
-	inviteFrame.text:SetText(("%s invites you to the Hangout room |c%s%s|r.%s"):format(from, ns.HEX, name, extra))
-	local data = { from = from, id = id, name = name }
-	inviteFrame.data = data
-	inviteFrame:Show()
-	if SOUNDKIT and SOUNDKIT.IG_PLAYER_INVITE then PlaySound(SOUNDKIT.IG_PLAYER_INVITE) end
-	if ns.db.alerts.taskbar and type(FlashClientIcon) == "function" then pcall(FlashClientIcon) end
-	C_Timer.After(120, function()
-		if inviteFrame.data == data and inviteFrame:IsShown() then
-			inviteFrame:Hide()
-			showNextInvite()
-		end
-	end)
-end
-
 -- Key bindings (Options > Keybindings > AddOns > Hangout)
 BINDING_HEADER_HANGOUT = "Hangout"
 BINDING_NAME_HANGOUT_TOGGLE = "Show or hide the Hangout window"
@@ -1659,8 +1530,6 @@ function Hangout_Focus()
 	-- Wait a frame so the key press itself doesn't get typed into the box.
 	C_Timer.After(0, UI.focus)
 end
-
-ns.on("HANGOUT_INIT", registerPopups)
 
 ns.on("HANGOUT_LOGIN", function()
 	create()

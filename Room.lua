@@ -1,41 +1,96 @@
--- The rooms you're in: who's in each one, who's online, invites, and chat lines.
+-- The rooms: your Battle.net group channels (and in-game community channels).
 --
--- Every room has a random id and every message on the wire carries it, so one client
--- can keep several rooms apart (one tab each) and copies as old as 1.1.0 still
--- understand us. Nothing in the wire format changed when rooms became plural.
+-- Every line goes through Battle.net, so everyone in the group sees it in the game's
+-- own chat and in the Battle.net app, with or without Hangout. Hangout is the window
+-- around it: tabs, emotes, item links, fading, alerts.
 --
--- A room's member list is last-write-wins: every entry carries the server time it was
--- last changed, and newer entries replace older ones when copies are compared.
--- Removed members are kept as "gone" entries so they can't sneak back in.
+-- During boss fights and in battlegrounds the game hides chat from addons and won't
+-- let them post. Your chat tab keeps the conversation going; lines typed in Hangout
+-- wait and go out when the fight ends, and Hangout reads what it missed from the
+-- group's history then.
+--
+-- Saved separately from 1.x's whisper rooms (HangoutCharDB.rooms), so going back to
+-- 1.2.4 finds those untouched.
 
 local _, ns = ...
 
 local Room = {}
 ns.Room = Room
 
-local HEARTBEAT = 60      -- tell online friends we're still here
-local TIMEOUT = 150       -- no word for this long means they went offline
-local REPROBE = 300       -- check on offline friends this often
-local SAY_REPROBE = 120   -- ...and also when you talk, at most this often
-local INVITE_ANSWER = 60
-local INVITE_VALID = 600
-local HISTORY = 200
-local MAX_ROOMS = 8       -- tabs get silly past this, and every room costs traffic
+local MAX_ROOMS = 8
+local HISTORY = 200       -- lines kept per room
+local FETCH = 100         -- lines asked from the group's history at a time
+local SAME_LINE = 120     -- a chat-tab line and a group message this close together can be the same line
+local LINE_BYTES = 250    -- the game takes up to 255 per message
 
 Room.MAX_ROOMS = MAX_ROOMS
 
-local peers = {}          -- roomId -> key -> { online, seen, ver, probedAt }
-local invites = {}        -- roomId -> key -> { n, at, reported }
-local seenMessages = {}   -- "<roomId>/<key>/<msgId>" -> GetTime()
-local aloneNoticeAt = {}  -- roomId -> when we last said nobody else is online
-local lockNoticeAt = {}   -- roomId -> when we last explained the chat lockdown
-local lastHeartbeat, lastReprobe, lastSayProbe = 0, 0, 0
+local CLUB_GUILD = (Enum and Enum.ClubType and Enum.ClubType.Guild) or 2
+local CLUB_BNET = (Enum and Enum.ClubType and Enum.ClubType.BattleNet) or 0
+local STREAM_GUILD = (Enum and Enum.ClubStreamType and Enum.ClubStreamType.Guild) or 1
+local STREAM_OFFICER = (Enum and Enum.ClubStreamType and Enum.ClubStreamType.Officer) or 2
+local P = (Enum and Enum.ClubMemberPresence) or {}
+local ONLINE = { [P.Online or 1] = true, [P.OnlineMobile or 2] = true, [P.Away or 4] = true, [P.Busy or 5] = true }
+local MOBILE = P.OnlineMobile or 2
 
--- Rooms and the active tab ---------------------------------------------------------
+local queue = {}          -- lines typed while the game won't let us post: { id, text }
+local missed = {}         -- roomId (or "*") -> lines arrived that the game hid from us
+local fromChatTab = setmetatable({}, { __mode = "k" })  -- history entries the chat tab already paired with
+local askedAt = {}        -- roomId -> when we last asked the game for history
+local lockNoticeAt = {}
+local wasLocked = false
+local focused             -- { clubId, streamId } we asked the game to keep fresh
+
+-- Helpers ---------------------------------------------------------------------------
+
+local function secret(v)
+	return issecretvalue ~= nil and issecretvalue(v) and true or false
+end
+
+-- Call a C_Club function without letting a missing or refusing API break us.
+local function club(fn, ...)
+	local f = C_Club and C_Club[fn]
+	if type(f) ~= "function" then return nil end
+	local ok, a, b = pcall(f, ...)
+	if ok then return a, b end
+	ns.debug("C_Club.%s: %s", fn, tostring(a))
+	return nil
+end
+
+local function idFor(clubId, streamId)
+	if clubId == nil or streamId == nil or secret(clubId) or secret(streamId) then return nil end
+	return ("c%ss%s"):format(tostring(clubId), tostring(streamId))
+end
+Room.idFor = idFor
+
+local function classFile(classID)
+	if type(classID) ~= "number" or secret(classID) then return nil end
+	if C_CreatureInfo and C_CreatureInfo.GetClassInfo then
+		local info = C_CreatureInfo.GetClassInfo(classID)
+		if info and info.classFile then return info.classFile end
+	end
+	if GetClassInfo then
+		local _, file = GetClassInfo(classID)
+		return file
+	end
+	return nil
+end
+
+local function store()
+	local c = ns.char
+	if not c then return nil end
+	c.groups = c.groups or {}
+	c.groupOrder = c.groupOrder or {}
+	c.groupHistories = c.groupHistories or {}
+	return c
+end
 
 local function rooms()
-	return ns.char and ns.char.rooms or {}
+	local c = store()
+	return c and c.groups or {}
 end
+
+-- Rooms and the active tab ---------------------------------------------------------
 
 function Room.count()
 	local n = 0
@@ -43,26 +98,24 @@ function Room.count()
 	return n
 end
 
--- The room whose tab is in front. Falls back to the first one we have if the saved
--- choice points at a room we've since left.
 function Room.activeId()
-	local c = ns.char
+	local c = store()
 	if not c then return nil end
-	if c.active and c.rooms[c.active] then return c.active end
-	c.active = nil
-	for _, id in ipairs(c.order) do
-		if c.rooms[id] then
-			c.active = id
+	if c.groupActive and c.groups[c.groupActive] then return c.groupActive end
+	c.groupActive = nil
+	for _, id in ipairs(c.groupOrder) do
+		if c.groups[id] then
+			c.groupActive = id
 			break
 		end
 	end
-	if not c.active then
-		for id in pairs(c.rooms) do
-			c.active = id
+	if not c.groupActive then
+		for id in pairs(c.groups) do
+			c.groupActive = id
 			break
 		end
 	end
-	return c.active
+	return c.groupActive
 end
 
 function Room.get(id)
@@ -71,27 +124,39 @@ function Room.get(id)
 	return active and rooms()[active] or nil
 end
 
+-- Ask the game to keep the room in front up to date, the way the Communities window
+-- does for the channel you're looking at.
+local function focus(r)
+	if focused and r and focused.clubId == r.clubId and focused.streamId == r.streamId then return end
+	if focused then club("UnfocusStream", focused.clubId, focused.streamId) end
+	focused = nil
+	if r then
+		club("FocusStream", r.clubId, r.streamId)
+		focused = { clubId = r.clubId, streamId = r.streamId }
+	end
+end
+
 function Room.setActive(id)
-	local c = ns.char
-	if not c or not c.rooms[id] then return false end
-	c.active = id
+	local c = store()
+	if not c or not c.groups[id] then return false end
+	c.groupActive = id
+	focus(c.groups[id])
 	return true
 end
 
--- Rooms in tab order, repairing the order list if a save went stale.
 function Room.ordered()
-	local c = ns.char
+	local c = store()
 	local out = {}
 	if not c then return out end
 	local seen = {}
-	for i = #c.order, 1, -1 do
-		local id = c.order[i]
-		if not c.rooms[id] or seen[id] then table.remove(c.order, i) else seen[id] = true end
+	for i = #c.groupOrder, 1, -1 do
+		local id = c.groupOrder[i]
+		if not c.groups[id] or seen[id] then table.remove(c.groupOrder, i) else seen[id] = true end
 	end
-	for _, id in ipairs(c.order) do out[#out + 1] = c.rooms[id] end
-	for id, r in pairs(c.rooms) do
+	for _, id in ipairs(c.groupOrder) do out[#out + 1] = c.groups[id] end
+	for id, r in pairs(c.groups) do
 		if not seen[id] then
-			c.order[#c.order + 1] = id
+			c.groupOrder[#c.groupOrder + 1] = id
 			out[#out + 1] = r
 		end
 	end
@@ -113,128 +178,195 @@ function Room.byName(name)
 end
 
 function Room.history(id)
-	local c = ns.char
+	local c = store()
 	if not c then return {} end
 	id = id or Room.activeId()
 	if not id then return {} end
-	c.histories[id] = c.histories[id] or {}
-	return c.histories[id]
+	c.groupHistories[id] = c.groupHistories[id] or {}
+	return c.groupHistories[id]
 end
 
--- Presence -------------------------------------------------------------------------
+local function roomFor(clubId, streamId)
+	local id = idFor(clubId, streamId)
+	return id and rooms()[id] or nil
+end
 
-local function peerTable(id)
-	local t = peers[id]
-	if not t then
-		t = {}
-		peers[id] = t
+-- The groups you're in --------------------------------------------------------------
+
+-- Every channel of every group and community you're in (not the guild's own chat):
+-- { id, clubId, streamId, name, clubName, streamName, bnet, shown }.
+local lastAvailable = {}
+
+function Room.available()
+	-- During a fight the game hides the list; use what we saw last.
+	if ns.lockdown() then
+		for _, a in ipairs(lastAvailable) do a.shown = rooms()[a.id] ~= nil end
+		return lastAvailable
 	end
-	return t
-end
-
-local function peer(id, key)
-	local t = peerTable(id)
-	local p = t[key]
-	if not p then
-		p = {}
-		t[key] = p
-	end
-	return p
-end
-
-function Room.isOnline(key, id)
-	id = id or Room.activeId()
-	local t = id and peers[id]
-	local p = t and t[key]
-	return p ~= nil and p.online == true
-end
-
-local function invitesFor(id)
-	local t = invites[id]
-	if not t then
-		t = {}
-		invites[id] = t
-	end
-	return t
-end
-
-local function cleanRoomName(s)
-	if not ns.readable(s) then return "" end
-	s = s:gsub("[^%w%s%-_']", "")
-	s = s:gsub("%s+", " ")
-	s = strtrim(s)
-	if #s > 24 then s = strtrim(s:sub(1, 24)) end
-	return s
-end
-Room.cleanRoomName = cleanRoomName
-
-local function join(...)
-	return table.concat({ ... }, "~")
-end
-
-local function sendCtrl(name, payload)
-	ns.Comm.send(ns.Comm.PREFIX_CTRL, name, payload, false)
-end
-
--- Member list on the wire: "name=time=gone=class,name=time=gone=class,..."
-local function encodeRoster(r)
-	local parts = {}
-	for _, e in pairs(r.roster) do
-		parts[#parts + 1] = table.concat({ e.n, tostring(e.t or 0), e.g and "1" or "0", e.c or "" }, "=")
-	end
-	return join("R", r.id, r.name, table.concat(parts, ","))
-end
-Room.encodeRoster = encodeRoster
-
-local function decodeRoster(s)
 	local out = {}
-	for item in s:gmatch("[^,]+") do
-		local n, t, g, c = item:match("^([^=]+)=(%d+)=([01])=(%u*)$")
-		if n then
-			out[#out + 1] = { n = n, t = tonumber(t), g = g == "1", c = c ~= "" and c or nil }
-		end
-	end
-	return out
-end
-Room.decodeRoster = decodeRoster
-
--- Returns: changed, list of newly added names, whether we ourselves were removed.
-local function merge(r, entries)
-	local changed, added, removedMe = false, {}, false
-	for _, e in ipairs(entries) do
-		local k = ns.key(e.n)
-		if k then
-			local cur = r.roster[k]
-			local newer = not cur or e.t > cur.t or (e.t == cur.t and e.g and not cur.g)
-			if newer then
-				local wasActive = cur ~= nil and not cur.g
-				r.roster[k] = { n = e.n, t = e.t, g = e.g, c = e.c or (cur and cur.c) }
-				changed = true
-				if k == ns.meKey then
-					if e.g then removedMe = true end
-				elseif e.g then
-					peerTable(r.id)[k] = nil
-				elseif not wasActive then
-					added[#added + 1] = e.n
+	for _, info in ipairs(club("GetSubscribedClubs") or {}) do
+		local clubType = info.clubType
+		if not secret(clubType) and clubType ~= CLUB_GUILD and ns.readable(info.name) then
+			local streams = {}
+			for _, s in ipairs(club("GetStreams", info.clubId) or {}) do
+				if ns.readable(s.name) and not secret(s.streamType)
+					and s.streamType ~= STREAM_GUILD and s.streamType ~= STREAM_OFFICER then
+					streams[#streams + 1] = s
 				end
-			elseif cur and e.c and not cur.c then
-				cur.c = e.c
+			end
+			local short = ns.readable(info.shortName) and strtrim(info.shortName) ~= "" and info.shortName or info.name
+			for i, s in ipairs(streams) do
+				local id = idFor(info.clubId, s.streamId)
+				if id then
+					out[#out + 1] = {
+						order = i,
+						id = id, clubId = info.clubId, streamId = s.streamId,
+						name = #streams > 1 and (short .. " - " .. s.name) or info.name,
+						clubName = info.name, streamName = s.name,
+						bnet = clubType == CLUB_BNET, shown = rooms()[id] ~= nil,
+					}
+				end
 			end
 		end
 	end
-	return changed, added, removedMe
+	-- Groups by name, each group's channels in the order the group has them.
+	table.sort(out, function(a, b)
+		if a.clubName ~= b.clubName then return strlower(a.clubName) < strlower(b.clubName) end
+		return a.order < b.order
+	end)
+	lastAvailable = out
+	return out
 end
-Room.merge = merge
+
+-- Keep the names we show in step with renames, and drop channels we've left.
+local function refreshNames()
+	local list = Room.available()
+	if #list == 0 then return false end   -- not loaded yet (or hidden in a fight): change nothing
+	local byId = {}
+	for _, a in ipairs(list) do byId[a.id] = a end
+	local changed = false
+	for id, r in pairs(rooms()) do
+		local a = byId[id]
+		if a then
+			if r.name ~= a.name or r.bnet ~= a.bnet or r.leftAt then
+				r.name, r.bnet, r.leftAt = a.name, a.bnet, nil
+				changed = true
+			end
+		elseif not r.leftAt then
+			r.leftAt = ns.now()
+			changed = true
+		end
+	end
+	return changed
+end
+
+local loadHistory   -- below
+
+function Room.add(id, quiet)
+	local c = store()
+	if not c then return nil end
+	if c.groups[id] then
+		Room.setActive(id)
+		ns.UI.roomsChanged()
+		return c.groups[id]
+	end
+	if Room.count() >= MAX_ROOMS then
+		ns.print(("You have %d tabs already. Remove one first (right-click its tab)."):format(MAX_ROOMS))
+		return nil
+	end
+	local found
+	for _, a in ipairs(Room.available()) do
+		if a.id == id then found = a end
+	end
+	if not found then
+		ns.print("That group channel isn't available right now.")
+		return nil
+	end
+	local r = { id = id, clubId = found.clubId, streamId = found.streamId, name = found.name, bnet = found.bnet }
+	c.groups[id] = r
+	c.groupOrder[#c.groupOrder + 1] = id
+	if not quiet then
+		c.groupActive = id
+		focus(r)
+		ns.print(("Added %s. Lines there go through Battle.net, so everyone in the group sees them."):format(r.name))
+	end
+	loadHistory(r)
+	ns.UI.roomsChanged()
+	return r
+end
+
+-- Take a tab away. You stay in the group: this only stops showing it in Hangout.
+function Room.hide(id, quiet)
+	local c = store()
+	local r = id and c and c.groups[id]
+	if not r then return end
+	c.groups[id] = nil
+	c.groupHistories[id] = nil
+	for i = #c.groupOrder, 1, -1 do
+		if c.groupOrder[i] == id then table.remove(c.groupOrder, i) end
+	end
+	if c.groupActive == id then c.groupActive = nil end
+	if focused and focused.clubId == r.clubId and focused.streamId == r.streamId then focus(nil) end
+	if not quiet then
+		ns.print(("%s is no longer a tab. You're still in the group; |cffffffff/ho add|r brings it back."):format(r.name))
+	end
+	Room.activeId()
+	ns.UI.roomsChanged()
+end
+Room.leave = Room.hide
+
+local chatNumber   -- below
+
+-- The first time, open tabs for the group channels you already have in your chat (the
+-- ones the game shows as "1. gbb - lol"). If none are, open them all, as many as fit.
+-- Waits for the chat channels to load after login.
+local settled = false
+local function setUpOnce()
+	local c = store()
+	if not c or c.groupSetup or not settled then return end
+	local list = Room.available()
+	if #list == 0 then return end
+	c.groupSetup = true
+	local inChat = {}
+	for _, a in ipairs(list) do
+		if chatNumber(a) then inChat[#inChat + 1] = a end
+	end
+	for _, a in ipairs(#inChat > 0 and inChat or list) do
+		if Room.count() >= MAX_ROOMS then break end
+		if not c.groups[a.id] then Room.add(a.id, true) end
+	end
+	local active = Room.get()
+	if active then focus(active) end
+	if Room.count() > 0 then
+		ns.print(("your Battle.net group channels are tabs now: %s."):format((function()
+			local names = {}
+			for _, r in ipairs(Room.ordered()) do names[#names + 1] = r.name end
+			return table.concat(names, ", ")
+		end)()))
+	end
+	ns.UI.roomsChanged()
+end
+Room.setUpOnce = setUpOnce
+
+-- Members ---------------------------------------------------------------------------
+
+local lastMembers = {}
 
 function Room.members(id)
 	local r = Room.get(id)
 	local list = {}
 	if not r then return list end
-	for k, e in pairs(r.roster) do
-		if not e.g then
+	-- During a fight the game hides who's who; use what we saw last.
+	if ns.lockdown() then return lastMembers[r.id] or list end
+	for _, memberId in ipairs(club("GetClubMembers", r.clubId) or {}) do
+		local m = club("GetMemberInfo", r.clubId, memberId)
+		if m and ns.readable(m.name) then
+			local presence = not secret(m.presence) and m.presence or nil
+			local me = m.isSelf == true
 			list[#list + 1] = {
-				key = k, name = e.n, class = e.c, me = k == ns.meKey,
-				online = k == ns.meKey or Room.isOnline(k, r.id),
+				key = strlower(m.name), name = m.name, class = classFile(m.classID), me = me,
+				online = me or (presence ~= nil and ONLINE[presence] == true),
+				mobile = presence == MOBILE,
 			}
 		end
 	end
@@ -242,6 +374,7 @@ function Room.members(id)
 		if a.online ~= b.online then return a.online end
 		return a.name < b.name
 	end)
+	lastMembers[r.id] = list
 	return list
 end
 
@@ -253,363 +386,326 @@ function Room.onlineCount(id)
 	return n
 end
 
-local function onlineNames(r)
-	local names = {}
-	if not r then return names end
-	for k, e in pairs(r.roster) do
-		if not e.g and k ~= ns.meKey and Room.isOnline(k, r.id) then names[#names + 1] = e.n end
+function Room.isOnline(key, id)
+	for _, m in ipairs(Room.members(id)) do
+		if m.key == key then return m.online end
 	end
-	return names
+	return false
 end
 
-local function hello(r, name, wantReply)
-	if not r then return end
-	sendCtrl(name, join("H", r.id, ns.VERSION, ns.myClass or "", wantReply and "r" or ""))
-	local k = ns.key(name)
-	if k then peer(r.id, k).probedAt = GetTime() end
+-- Lines -----------------------------------------------------------------------------
+
+local function messageKey(r, messageId)
+	return ("%s/%s/%s"):format(r.id, tostring(messageId.epoch), tostring(messageId.position))
 end
 
-function Room.broadcastRoster(r, exceptKey)
-	if not r then return end
-	local payload = encodeRoster(r)
-	for k, e in pairs(r.roster) do
-		if not e.g and k ~= ns.meKey and k ~= exceptKey and Room.isOnline(k, r.id) then
-			sendCtrl(e.n, payload)
-		end
-	end
+-- A history entry from a group message. Returns nil, true when the game hides it from
+-- addons (a boss fight or battleground).
+local function entryFrom(r, info)
+	if type(info) ~= "table" or info.destroyed then return nil end
+	if not ns.readable(info.content) then return nil, true end
+	local a = info.author or {}
+	local id = info.messageId or {}
+	local epoch = tonumber(id.epoch) or 0
+	return {
+		t = math.floor(epoch / 1000000), ep = epoch, po = tonumber(id.position) or 0,
+		n = ns.readable(a.name) and a.name or "?", c = classFile(a.classID),
+		x = (info.content:gsub("[\r\n]+", " ")), k = id.epoch and messageKey(r, id) or nil,
+		me = a.isSelf == true or nil,
+	}
 end
 
--- Ask every offline member of every room whether they're around. `force` skips the
--- per-person cooldown.
-function Room.probeOffline(force)
-	local t = GetTime()
-	for _, r in ipairs(Room.ordered()) do
-		for k, e in pairs(r.roster) do
-			if not e.g and k ~= ns.meKey and not Room.isOnline(k, r.id) then
-				local p = peers[r.id] and peers[r.id][k]
-				if force or not p or not p.probedAt or t - p.probedAt > 60 then
-					hello(r, e.n, true)
-				end
-			end
-		end
-	end
-end
-
-local function cameOnline(r, key, name)
-	local p = peer(r.id, key)
-	local was = p.online
-	p.online, p.seen = true, GetTime()
-	if not was then
-		ns.UI.note(r.id, ("%s is here."):format(name))
-		ns.UI.refresh()
-	end
-	return p
-end
-
-function Room.markOffline(key, id)
-	local r = Room.get(id)
-	local p = r and peers[r.id] and peers[r.id][key]
-	if p and p.online then
-		p.online = false
-		local e = r.roster[key]
-		if e then ns.UI.note(r.id, ("%s went offline."):format(e.n)) end
-		ns.UI.refresh()
-	end
-end
-
--- Accept (or refuse) traffic from `sender`. Anyone who knows a room's random id was
--- invited by someone, so unknown senders are added; removed members are refused unless
--- we invited them back.
-local function admit(r, key, sender, class)
-	local e = r.roster[key]
-	local pending = invitesFor(r.id)
-	if e and e.g then
-		local inv = pending[key]
-		if inv and GetTime() - inv.at < INVITE_VALID then
-			e.g, e.t = false, ns.now()
-			pending[key] = nil
-			Room.broadcastRoster(r, key)
-		else
-			return nil
-		end
-	end
-	if not e then
-		e = { n = sender, t = 0 }
-		r.roster[key] = e
-	end
-	e.n = sender
-	if class and class ~= "" then e.c = class end
-	pending[key] = nil
-	return e
-end
-
-local function addLine(roomId, name, class, text, t, mine)
-	local h = Room.history(roomId)
-	h[#h + 1] = { t = t, n = name, c = class, x = text }
+local function sortHistory(h)
+	table.sort(h, function(a, b)
+		local ea, eb = a.ep or (a.t or 0) * 1000000, b.ep or (b.t or 0) * 1000000
+		if ea ~= eb then return ea < eb end
+		return (a.po or 0) < (b.po or 0)
+	end)
 	while #h > HISTORY do table.remove(h, 1) end
-	ns.UI.chat(roomId, name, class, text, t, mine)
 end
 
--- Incoming ------------------------------------------------------------------------
-
-local function onHello(sender, key, id, ver, class, flags)
-	local r = rooms()[id]
-	if not r then return end
-	local e = admit(r, key, sender, class)
-	if not e then
-		-- They were removed (or left) but their copy doesn't know yet.
-		if flags:find("r", 1, true) then sendCtrl(sender, encodeRoster(r)) end
-		return
+local function hasKey(h, k)
+	if not k then return false end
+	for i = #h, 1, -1 do
+		if h[i].k == k then return true end
 	end
-	local p = cameOnline(r, key, sender)
-	p.ver = ver
-	if flags:find("r", 1, true) then
-		hello(r, sender, false)
-		sendCtrl(sender, encodeRoster(r))
-	end
+	return false
 end
 
-local function onRoster(sender, key, id, entries)
-	local r = rooms()[id]
-	if not r then return end
-	local changed, added, removedMe = merge(r, decodeRoster(entries))
-	if removedMe then
-		ns.print(("You're no longer in %s (removed by %s)."):format(r.name, sender))
-		Room.forget(id)
-		return
-	end
-	local e = r.roster[key]
-	if e and not e.g then cameOnline(r, key, e.n) end
-	if changed then
-		Room.broadcastRoster(r, key)
-		ns.UI.refresh()
-	end
-	for _, name in ipairs(added) do hello(r, name, true) end
-end
+-- The same line can reach us twice: as a group message (with its id) and as a line in
+-- the chat tab (without one). These pair the two up, oldest first, so a line said twice
+-- in a row still shows twice.
 
-local function onInvite(sender, key, id, name)
-	local r = rooms()[id]
-	if r then
-		-- We're already in this one; just let them know we're here.
-		hello(r, sender, true)
-		return
-	end
-	ns.UI.showInvite(sender, id, cleanRoomName(name))
-end
-
-ns.Comm.listen(ns.Comm.PREFIX_CTRL, function(body, sender, key)
-	local id, ver, class, flags = body:match("^H~([^~]*)~([^~]*)~([^~]*)~([^~]*)$")
-	if id then return onHello(sender, key, id, ver, class, flags) end
-	local rid, _, entries = body:match("^R~([^~]*)~([^~]*)~(.*)$")
-	if rid then return onRoster(sender, key, rid, entries) end
-	local iid, iname = body:match("^I~([^~]*)~(.*)$")
-	if iid then return onInvite(sender, key, iid, iname) end
-	local did = body:match("^D~(.*)$")
-	if did then
-		local r = rooms()[did]
-		if r then
-			ns.print(("%s said no to the %s invite."):format(sender, r.name))
-			invitesFor(did)[key] = nil
+-- A group message: was it shown already from the chat tab? Then give that entry its id.
+local function claimChatLine(h, e)
+	for _, x in ipairs(h) do
+		if not x.k and x.x == e.x and math.abs((x.t or 0) - (e.t or 0)) <= SAME_LINE then
+			x.k, x.ep, x.po, x.c = e.k, e.ep, e.po, x.c or e.c
+			if e.me then x.me = true end
+			fromChatTab[x] = true
+			return true
 		end
 	end
+	return false
+end
+
+-- A line in the chat tab: was it shown already as a group message?
+local function claimGroupLine(h, text, at)
+	for _, x in ipairs(h) do
+		if x.k and not fromChatTab[x] and x.x == text and math.abs((x.t or 0) - at) <= SAME_LINE then
+			fromChatTab[x] = true
+			return true
+		end
+	end
+	return false
+end
+
+-- A line as it arrives: into the history and the window.
+local function addLive(r, e)
+	local h = Room.history(r.id)
+	if hasKey(h, e.k) or claimChatLine(h, e) then return end
+	h[#h + 1] = e
+	sortHistory(h)
+	ns.UI.chat(r.id, e.n, e.c, e.x, e.t, e.me)
+end
+
+-- Lines came in that the game hid from us: say so once per fight, catch up after.
+local function hidden(r)
+	missed[r and r.id or "*"] = true
+	local key = r and r.id or "*"
+	if GetTime() - (lockNoticeAt[key] or 0) < 120 then return end
+	lockNoticeAt[key] = GetTime()
+	local shown = Room.get()
+	if shown and (not r or r.id == shown.id) then
+		ns.UI.note(shown.id, "WoW hides group chat from addons during this fight. It keeps going in your chat tab, and shows up here when the fight ends.")
+	end
+	ns.UI.refresh()
+end
+
+-- Merge the group's recent history into ours. `live`: count new lines as unread and
+-- show them (catching up after a fight); otherwise just redraw.
+local function mergeHistory(r, messages, live)
+	local h = Room.history(r.id)
+	local added = {}
+	for _, info in ipairs(messages or {}) do
+		local e = entryFrom(r, info)
+		if e and e.k and not hasKey(h, e.k) and not claimChatLine(h, e) then
+			h[#h + 1] = e
+			added[#added + 1] = e
+		end
+	end
+	if #added == 0 then return 0 end
+	sortHistory(h)
+	if live then
+		for _, e in ipairs(added) do ns.UI.chat(r.id, e.n, e.c, e.x, e.t, e.me, true) end
+	end
+	ns.UI.historyChanged(r.id)
+	return #added
+end
+
+local function emptyRange(range)
+	local o, n = range.oldestMessageId, range.newestMessageId
+	if not o or not n then return true end
+	return n.epoch < o.epoch or (n.epoch == o.epoch and n.position < o.position)
+end
+
+-- Read the group's recent history, asking the game to fetch it if it hasn't yet. An
+-- empty channel stays empty, so ask at most once a minute (and never in answer to the
+-- game saying it has fetched some: that would go round in circles).
+function loadHistory(r, live, noAsking)
+	if not r or ns.lockdown() then return false end
+	local ranges = club("GetMessageRanges", r.clubId, r.streamId)
+	local last = type(ranges) == "table" and ranges[#ranges] or nil
+	if not last or emptyRange(last) then
+		if not noAsking and GetTime() - (askedAt[r.id] or -1000) >= 60 then
+			askedAt[r.id] = GetTime()
+			club("RequestMoreMessagesBefore", r.clubId, r.streamId, nil, FETCH)
+		end
+		return false
+	end
+	local messages = club("GetMessagesBefore", r.clubId, r.streamId, last.newestMessageId, FETCH)
+	mergeHistory(r, messages, live)
+	return true
+end
+Room.loadHistory = function(id, live) return loadHistory(Room.get(id), live) end
+
+-- Incoming --------------------------------------------------------------------------
+
+ns.on("CLUB_MESSAGE_ADDED", function(clubId, streamId, messageId)
+	if secret(clubId) or secret(streamId) then return hidden(nil) end
+	local r = roomFor(clubId, streamId)
+	if not r then return end
+	if ns.lockdown() then return hidden(r) end
+	local info = club("GetMessageInfo", clubId, streamId, messageId)
+	local e, isHidden = entryFrom(r, info)
+	if isHidden then return hidden(r) end
+	if e then addLive(r, e) end
 end)
 
-ns.Comm.listen(ns.Comm.PREFIX_MSG, function(body, sender, key)
-	local id, msgId, class, text = body:match("^M~([^~]*)~([^~]*)~([^~]*)~(.*)$")
-	if not id then return end
-	local r = rooms()[id]
-	if not r then return end
-	local e = admit(r, key, sender, class)
-	if not e then return end
-	local dedupe = id .. "/" .. key .. "/" .. msgId
-	if seenMessages[dedupe] then return end
-	seenMessages[dedupe] = GetTime()
-	cameOnline(r, key, sender)
-	text = text:gsub("[\r\n]+", " ")
-	addLine(id, sender, e.c, text, ns.now(), false)
+ns.on("CLUB_MESSAGE_HISTORY_RECEIVED", function(clubId, streamId)
+	local r = not secret(clubId) and not secret(streamId) and roomFor(clubId, streamId) or nil
+	if r then loadHistory(r, false, true) end
 end)
 
--- Said when the server actually turns a message away, not merely because the client
--- flags chat as restricted: some of what it covers still lets our whispers through.
-ns.Comm.onLockdown = function()
-	local r = Room.get()
+-- The same lines also reach the normal chat when the channel is in a chat tab. If the
+-- game didn't tell us about a line any other way, take it from there.
+local function myAccountId()
+	if not BNGetInfo then return nil end
+	local ok, id = pcall(BNGetInfo)
+	return ok and id or nil
+end
+
+ns.on("CHAT_MSG_COMMUNITIES_CHANNEL", function(text, sender, _, _, _, _, _, _, channelBase, _, _, _, bnSenderID)
+	if not ns.readable(text) or not ns.readable(channelBase) then
+		if text ~= nil and not ns.readable(text) then hidden(nil) end
+		return
+	end
+	local clubId, streamId = channelBase:match("(%d+):(%d+)")
+	local r = clubId and rooms()[("c%ss%s"):format(clubId, streamId)]
 	if not r then return end
+	local clean = text:gsub("[\r\n]+", " ")
+	local at = ns.now()
+	local me = ns.key(sender) == ns.meKey
+	if not me and bnSenderID ~= nil and not secret(bnSenderID) and bnSenderID ~= 0 then
+		me = bnSenderID == myAccountId()
+	end
+	-- Give the group message a moment to arrive with its id; it usually comes first.
+	C_Timer.After(1, function()
+		local h = Room.history(r.id)
+		if claimGroupLine(h, clean, at) then return end
+		local name = ns.readable(sender) and (Ambiguate and Ambiguate(sender, "none") or sender) or "?"
+		local e = { t = at, n = name, x = clean, me = me or nil }
+		h[#h + 1] = e
+		sortHistory(h)
+		ns.UI.chat(r.id, e.n, e.c, e.x, e.t, e.me)
+	end)
+end)
+
+for _, event in ipairs({ "CLUB_MEMBER_PRESENCE_UPDATED", "CLUB_MEMBER_ADDED", "CLUB_MEMBER_REMOVED", "CLUB_MEMBERS_UPDATED" }) do
+	ns.on(event, function() ns.UI.refresh() end)
+end
+
+for _, event in ipairs({ "CLUB_ADDED", "CLUB_REMOVED", "CLUB_UPDATED", "CLUB_STREAM_ADDED", "CLUB_STREAM_REMOVED", "CLUB_STREAM_UPDATED" }) do
+	ns.on(event, function()
+		if not ns.char then return end
+		setUpOnce()
+		if refreshNames() then ns.UI.roomsChanged() end
+	end)
+end
+
+-- Outgoing --------------------------------------------------------------------------
+
+-- Long lines go out as several messages, split between words and never inside a link.
+local function split(text)
+	if #text <= LINE_BYTES then return { text } end
+	local links = {}
+	local masked = text:gsub("|c%x%x%x%x%x%x%x%x|H.-|h.-|h|r", function(l)
+		links[#links + 1] = l
+		return "\1" .. #links .. "\1"
+	end)
+	masked = masked:gsub("|H.-|h.-|h", function(l)
+		links[#links + 1] = l
+		return "\1" .. #links .. "\1"
+	end)
+	local function unmask(s) return (s:gsub("\1(%d+)\1", function(n) return links[tonumber(n)] end)) end
+	local out, cur = {}, ""
+	for word in masked:gmatch("%S+") do
+		local piece = unmask(word)
+		local candidate = cur == "" and piece or (cur .. " " .. piece)
+		if #candidate > LINE_BYTES and cur ~= "" then
+			out[#out + 1] = cur
+			cur = piece
+		else
+			cur = candidate
+		end
+		while #cur > LINE_BYTES and not cur:find("|H", 1, true) do
+			out[#out + 1] = cur:sub(1, LINE_BYTES)
+			cur = cur:sub(LINE_BYTES + 1)
+		end
+	end
+	if cur ~= "" then out[#out + 1] = cur end
+	return out
+end
+Room.split = split
+
+-- The chat number of the group channel, if it's in your chat (for "/3 text").
+function chatNumber(r)
+	if not GetChannelName then return nil end
+	local ok, n = pcall(GetChannelName, ("Community:%s:%s"):format(tostring(r.clubId), tostring(r.streamId)))
+	if ok and type(n) == "number" and n > 0 then return n end
+	return nil
+end
+
+-- Is this tab's channel in your chat, where the game shows its lines itself?
+function Room.inChat(id)
+	local r = Room.get(id)
+	return r ~= nil and chatNumber(r) ~= nil
+end
+
+local function holdNotice(r)
 	local t = GetTime()
-	if t - (lockNoticeAt[r.id] or 0) < 60 then return end
-	lockNoticeAt[r.id] = t
-	ns.UI.refresh()
+	if t - (lockNoticeAt["send/" .. r.id] or 0) < 60 then return end
+	lockNoticeAt["send/" .. r.id] = t
+	local n = chatNumber(r)
+	local where = n and (" To send it right away, type it in your normal chat with |cffffffff/%d|r."):format(n) or ""
 	local _, kind = IsInInstance()
-	if kind == "pvp" or kind == "arena" then
-		ns.UI.note(r.id, "WoW is blocking addon chat in this battleground. Your line goes out when the match ends.")
-	else
-		ns.UI.note(r.id, "WoW is blocking addon chat during this fight. Your line goes out when it ends.")
-	end
-end
-
-ns.Comm.onUnlocked = function()
-	local r = Room.get()
-	if r and lockNoticeAt[r.id] then
-		lockNoticeAt[r.id] = nil
-		ns.UI.note(r.id, "Chat is working again. Anything you typed has gone out.")
-	end
+	local fight = (kind == "pvp" or kind == "arena") and "in this battleground" or "during this fight"
+	ns.UI.note(r.id, ("WoW won't let addons post %s. Your line goes out when it ends.%s"):format(fight, where))
 	ns.UI.refresh()
 end
 
--- A whisper that bounced means they're offline everywhere, not just in one room.
-ns.Comm.onOffline = function(key)
-	for _, r in ipairs(Room.ordered()) do
-		Room.markOffline(key, r.id)
-		local inv = invites[r.id] and invites[r.id][key]
-		if inv and not inv.reported then
-			inv.reported = true
-			ns.print(("%s isn't online right now."):format(inv.n))
-		end
-	end
+-- Returns "sent", "wait" (the game won't let addons post right now) or "refused".
+local function post(r, text)
+	if ns.lockdown() then return "wait" end
+	local f = C_Club and C_Club.SendMessage
+	if type(f) ~= "function" then return "refused", "this client has no group chat" end
+	local ok, err = pcall(f, r.clubId, r.streamId, text)
+	if ok then return "sent" end
+	ns.debug("SendMessage refused: %s", tostring(err))
+	-- The lockdown can start between the check and the call.
+	if ns.lockdown() then return "wait" end
+	return "refused", err
 end
 
--- Actions -------------------------------------------------------------------------
-
-function Room.create(name)
-	name = cleanRoomName(name)
-	if name == "" then
-		ns.print("Give the room a name: |cffffffff/ho create Friends|r")
-		return
-	end
-	if Room.count() >= MAX_ROOMS then
-		ns.print(("You're in %d rooms already. Leave one first: |cffffffff/ho leave|r."):format(MAX_ROOMS))
-		return
-	end
-	if Room.byName(name) then
-		ns.print(("You're already in a room called %s."):format(name))
-		return
-	end
-	local c = ns.char
-	local id = ns.randomId(10)
-	local r = { id = id, name = name, roster = {} }
-	r.roster[ns.meKey] = { n = ns.me, t = ns.now(), c = ns.myClass }
-	c.rooms[id] = r
-	c.order[#c.order + 1] = id
-	c.histories[id] = {}
-	c.active = id
-	ns.print(("Room %s created. Invite friends with |cffffffff/ho invite First Last|r (they need Hangout too)."):format(name))
-	ns.UI.roomsChanged()
-	ns.UI.show()
-	return r
-end
-
-function Room.invite(name, id)
-	local r = Room.get(id)
-	if not r then
-		ns.print("Create a room first: |cffffffff/ho create <name>|r")
-		return
-	end
-	if not name or name == "" then
-		if UnitIsPlayer("target") then name = ns.unitFullName("target") end
-	end
-	name = ns.normalizeName(name)
-	local key = ns.key(name)
-	if not key then
-		ns.print("Who? |cffffffff/ho invite First Last|r, or target them and type |cffffffff/ho invite|r")
-		return
-	end
-	if key == ns.meKey then return end
-	if Room.isOnline(key, r.id) then
-		ns.print(("%s is already in %s."):format(name, r.name))
-		return
-	end
-	invitesFor(r.id)[key] = { n = name, at = GetTime() }
-	sendCtrl(name, join("I", r.id, r.name))
-	ns.print(("Invite to %s sent to %s."):format(r.name, name))
-end
-
-function Room.acceptInvite(from, id, name)
-	local c = ns.char
-	if not c.rooms[id] then
-		if Room.count() >= MAX_ROOMS then
-			ns.print(("You're in %d rooms already. Leave one first: |cffffffff/ho leave|r."):format(MAX_ROOMS))
-			return
-		end
-		local r = { id = id, name = name ~= "" and name or "Hangout", roster = {} }
-		r.roster[ns.meKey] = { n = ns.me, t = ns.now(), c = ns.myClass }
-		local fk = ns.key(from)
-		if fk then r.roster[fk] = { n = from, t = 0 } end
-		c.rooms[id] = r
-		c.order[#c.order + 1] = id
-		c.histories[id] = c.histories[id] or {}
-	end
-	c.active = id
-	local r = c.rooms[id]
-	hello(r, from, true)
-	sendCtrl(from, encodeRoster(r))
-	ns.print(("You joined %s."):format(r.name))
-	ns.UI.roomsChanged()
-	ns.UI.show()
-end
-
-function Room.declineInvite(from, id)
-	sendCtrl(from, "D~" .. id)
-end
-
-function Room.leave(id, quiet)
-	local r = Room.get(id)
-	if not r then
-		if not quiet then ns.print("You're not in a room.") end
-		return
-	end
-	r.roster[ns.meKey] = { n = ns.me, t = ns.now(), g = true, c = ns.myClass }
-	Room.broadcastRoster(r, nil)
-	ns.print(("You left %s."):format(r.name))
-	Room.forget(r.id)
-end
-
-function Room.remove(name, id)
-	local r = Room.get(id)
-	if not r then return end
-	name = ns.normalizeName(name)
-	local key = ns.key(name)
-	local e = key and r.roster[key]
-	if not e or e.g then
-		ns.print(("%s isn't in %s."):format(name or "?", r.name))
-		return
-	end
-	if key == ns.meKey then return Room.leave(r.id) end
-	r.roster[key] = { n = e.n, t = ns.now(), g = true, c = e.c }
-	peerTable(r.id)[key] = nil
-	Room.broadcastRoster(r, nil)
-	sendCtrl(e.n, encodeRoster(r))
-	ns.print(("Removed %s from %s."):format(e.n, r.name))
+local function refused(r, text)
+	local short = #text > 40 and (text:sub(1, 37) .. "...") or text
+	ns.UI.note(r.id, ("Battle.net didn't take that line (\"%s\"). Check you're still in %s, then try again."):format(short, r.name))
 	ns.UI.refresh()
 end
 
--- Drop a room and everything we remember about it.
-function Room.forget(id)
-	local c = ns.char
-	if not c or not id then return end
-	c.rooms[id] = nil
-	c.histories[id] = nil
-	for i = #c.order, 1, -1 do
-		if c.order[i] == id then table.remove(c.order, i) end
+local function flush()
+	while #queue > 0 do
+		local q = queue[1]
+		local r = rooms()[q.id]
+		if not r then
+			table.remove(queue, 1)
+		else
+			local result = post(r, q.text)
+			if result == "wait" then return false end
+			table.remove(queue, 1)
+			if result == "refused" then refused(r, q.text) end
+		end
 	end
-	peers[id] = nil
-	invites[id] = nil
-	aloneNoticeAt[id] = nil
-	if c.active == id then c.active = nil end
-	Room.activeId()
-	ns.UI.roomsChanged()
+	return true
+end
+
+function Room.queued()
+	return #queue
+end
+
+function Room.blocked()
+	return ns.lockdown() or #queue > 0
 end
 
 function Room.say(text, id)
 	local r = Room.get(id)
 	if not r then
-		ns.print("You're not in a room yet. |cffffffff/ho create <name>|r, or ask a friend to invite you.")
+		ns.print("No group channel to talk in yet. Press + in the Hangout window, or |cffffffff/ho add|r.")
 		return
 	end
 	if not ns.readable(text) then return end
 	text = text:gsub("[\r\n]+", " ")
 	text = strtrim(text)
-	-- Chat addons that rewrite the edit box can leave the slash command sitting in
-	-- the text (the Twitch Emotes suggestion list does), and people type "/hh" into
-	-- the Hangout box out of habit. Either way, don't repeat it into the room.
 	while true do
 		local rest = text:match("^/hh%s+(.+)$")
 		if not rest then break end
@@ -620,66 +716,66 @@ function Room.say(text, id)
 		ns.print("That message is too long.")
 		return
 	end
-	local msgId = ns.base36(ns.now()) .. ns.randomId(3)
-	local payload = "M~" .. r.id .. "~" .. msgId .. "~" .. (ns.myClass or "") .. "~" .. text
-	local targets = onlineNames(r)
-	for _, name in ipairs(targets) do
-		ns.Comm.send(ns.Comm.PREFIX_MSG, name, payload, true)
+	if r.leftAt then
+		ns.print(("%s isn't one of your group channels any more. Right-click its tab to remove it."):format(r.name))
+		return
 	end
-	addLine(r.id, ns.me, ns.myClass, text, ns.now(), true)
+	if #queue > 0 then flush() end
+	for _, piece in ipairs(split(text)) do
+		local result = #queue > 0 and "wait" or post(r, piece)
+		if result == "wait" then
+			queue[#queue + 1] = { id = r.id, text = piece }
+			holdNotice(r)
+		elseif result == "refused" then
+			refused(r, piece)
+		end
+	end
 	ns.UI.talkedHere()
+end
 
-	local t = GetTime()
-	if t - lastSayProbe > SAY_REPROBE then
-		lastSayProbe = t
-		Room.probeOffline(false)
+-- The fight is over: send what waited, read what we missed.
+local function unlocked()
+	local hadQueue = #queue > 0
+	flush()
+	local all = missed["*"]
+	for _, r in ipairs(Room.ordered()) do
+		if all or missed[r.id] then loadHistory(r, true) end
 	end
-	if #targets == 0 and t - (aloneNoticeAt[r.id] or 0) > 60 then
-		aloneNoticeAt[r.id] = t
-		ns.UI.note(r.id, ("Nobody else in %s is online right now."):format(r.name))
+	missed = {}
+	lockNoticeAt = {}
+	local shown = Room.get()
+	if shown and hadQueue and #queue == 0 then
+		ns.UI.note(shown.id, "Chat is working again. Anything you typed has gone out.")
 	end
+	ns.UI.refresh()
 end
 
 local function tick()
-	local list = Room.ordered()
-	if #list == 0 then return end
-	local t = GetTime()
-	local beat = t - lastHeartbeat >= HEARTBEAT
-	-- While the game is refusing our messages we can't say hello, so our friends stop
-	-- hearing from us and stop answering. The silence is ours, not theirs: don't take
-	-- anyone offline over it, or a long battleground empties the room.
-	local mute = ns.Comm.lockedOut
-	for _, r in ipairs(list) do
-		for k, p in pairs(peerTable(r.id)) do
-			if p.online and not mute and t - (p.seen or 0) > TIMEOUT then Room.markOffline(k, r.id) end
-		end
-		if beat then
-			for _, name in ipairs(onlineNames(r)) do hello(r, name, false) end
-		end
-		for k, inv in pairs(invitesFor(r.id)) do
-			if not inv.reported and t - inv.at > INVITE_ANSWER then
-				inv.reported = true
-				ns.print(("No answer from %s. Are they online, on your faction, with Hangout installed?"):format(inv.n))
-			end
-			if t - inv.at > INVITE_VALID then invitesFor(r.id)[k] = nil end
-		end
+	local locked = ns.lockdown()
+	if not locked and (wasLocked or next(missed)) then unlocked() end
+	if not locked and #queue > 0 then
+		if flush() then ns.UI.refresh() end
 	end
-	if beat then lastHeartbeat = t end
-	if t - lastReprobe >= REPROBE then
-		lastReprobe = t
-		Room.probeOffline(false)
-	end
-	for k, at in pairs(seenMessages) do
-		if t - at > 600 then seenMessages[k] = nil end
-	end
+	wasLocked = locked
+end
+
+for _, event in ipairs({ "PLAYER_REGEN_ENABLED", "ENCOUNTER_END", "ZONE_CHANGED_NEW_AREA", "PLAYER_ENTERING_WORLD" }) do
+	ns.on(event, function()
+		if ns.char then C_Timer.After(0.5, tick) end
+	end)
 end
 
 ns.on("HANGOUT_LOGIN", function()
-	lastHeartbeat, lastReprobe = GetTime(), GetTime()
-	C_Timer.NewTicker(5, tick)
-	-- Give the client a moment to settle after loading, then say hello to everyone.
-	C_Timer.After(6, function()
-		ns.Comm.selfTest()
-		Room.probeOffline(true)
-	end)
+	C_Timer.NewTicker(1, tick)
+	-- Groups load a moment after login; look again a few times.
+	local function settle(last)
+		if last then settled = true end
+		setUpOnce()
+		if refreshNames() then ns.UI.roomsChanged() end
+		for _, r in ipairs(Room.ordered()) do loadHistory(r, false) end
+		focus(Room.get())
+		ns.UI.refresh()
+	end
+	C_Timer.After(2, settle)
+	C_Timer.After(10, function() settle(true) end)
 end)
